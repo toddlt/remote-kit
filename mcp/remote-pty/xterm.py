@@ -142,13 +142,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def config_path():
-    if os.name == "nt":
-        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    elif sys.platform == "darwin":
-        root = Path.home() / "Library" / "Application Support"
-    else:
-        root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return root / "jupyter-shell" / "config.json"
+    return Path.home() / ".vtrainrc.json"
 
 
 def parse_url(value):

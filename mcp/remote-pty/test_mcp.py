@@ -1,5 +1,6 @@
 """Offline stdio contract checks. Never call a remote service."""
 from pathlib import Path
+import json
 import sys
 import tempfile
 import unittest
@@ -25,5 +26,10 @@ class MCPContract(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("profile", tools[name]["properties"])
                 profiles = await client.call_tool("list_profiles", {})
                 self.assertEqual(profiles.structuredContent, {"profiles": [], "default": None})
+                config = Path(temp) / ".vtrainrc.json"
+                config.write_text(json.dumps({"active": "lab", "profiles": {"lab": {}, "dev": {}}}))
+                profiles = await client.call_tool("list_profiles", {})
+                self.assertEqual(profiles.structuredContent,
+                                 {"profiles": ["dev", "lab"], "default": "lab"})
                 missing = await client.call_tool("list_sessions", {"profile": "missing"})
                 self.assertTrue(missing.isError)

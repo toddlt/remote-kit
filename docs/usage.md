@@ -2,6 +2,22 @@
 
 本机 Codex 通过 stdio 启动 server.py。xterm.py 是原客户端的独立副本，复用本机 Jupyter 配置。只读旁观启动时会短暂监听本机回环端口。具有工具访问权的客户端能以当前平台账号在容器里执行任意 Shell 命令。仅供受信任的客户端使用，不要在命令里传入密钥，命令和输出可能保留在历史或终端回放中。
 
+## 配置与迁移
+
+所有平台统一使用 `~/.vtrainrc.json`。文件根对象的 `active` 指向默认名称，`profiles` 按名称保存各自的 `url` 和 `token`。旧版只有 `url` 和 `token` 的单环境文件仍可读取，名称为 `default`。更新配置时先在同一目录写入临时文件，再原子替换。请避免两个进程同时编辑。
+
+在 `mcp/remote-pty` 目录中，手动执行 `uv run xterm.py config add lab` 新建、`uv run xterm.py config set lab` 更新、`uv run xterm.py use lab` 切换默认值。临时指定用 `--profile lab`。MCP 的 `list_profiles()` 仅返回名称和默认值。显式指定已保存名称时使用该配置。省略时，若进程设置了 `JUPYTER_URL` 或 `JUPYTER_TOKEN`，MCP 默认来源显示为 `<environment>`，否则使用文件中的 `active`。
+
+旧版用户先停止修改配置，确认新路径不存在，再把对应的旧文件移动到主目录并重命名为 `.vtrainrc.json`。新客户端只读写新路径，不自动合并两份文件。若两处已有文件，先核对各自的 profile，避免覆盖。
+
+| 平台 | 旧路径 |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\jupyter-shell\config.json` |
+| macOS | `~/Library/Application Support/jupyter-shell/config.json` |
+| Linux | `$XDG_CONFIG_HOME/jupyter-shell/config.json`，未设置时为 `~/.config/jupyter-shell/config.json` |
+
+独立保存的手动脚本也要更新到使用新路径的版本。迁移后重新启动 Codex，通过 `list_profiles()` 核对名称和默认项。配置只在本机保存，macOS 和 Linux 上可用 `chmod 600 ~/.vtrainrc.json` 限制访问。切换默认值不会改变已打开的会话。若更改了同名 profile 的目标地址或凭据，重启服务并重新连接，避免继续使用缓存的管理终端。
+
 ## 使用
 
 以下命令从仓库的 `mcp/remote-pty` 目录运行。示例中的 `lab` 为本机 profile 名称，请替换成自己的值。

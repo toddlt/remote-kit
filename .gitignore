@@ -18,6 +18,7 @@ Thumbs.db
 *.pem
 *.pfx
 config.json
+.vtrainrc.json*
 credentials*.json
 .codex/
 .local/

@@ -5,6 +5,7 @@
 - [remote-use 技能](skills/remote-use/SKILL.md) 负责选择 profile、管理会话和调用工具。
 - [remote-pty MCP](mcp/remote-pty/) 通过 stdio 提供任务发现、容器连接、命令执行、交互输入和旁观工具。
 - [使用与架构说明](docs/usage.md) 介绍会话生命周期、输出限制和扩展接口。
+- [项目背景、架构决策与路线图](docs/design.md) 说明为何采用持久 PTY，如何隔离 profile，以及未来如何接入 Ghostty、SSH 和其他终端。
 
 目前支持通过 Jupyter Terminal 访问 VTraining worker。自动分屏已在 Windows Terminal 验证。macOS 可以按下方步骤安装和开发，尚未实机验证。Ghostty 分屏和原生 SSH 后端仍待实现。
 
@@ -37,7 +38,7 @@ codex mcp add remote-pty -- "$service/.venv/bin/python" "$service/server.py"
 
 ### 每台机器单独配置 Jupyter
 
-仓库不包含登录信息。已有本地 profile 可以直接使用。首次使用时，在仓库根目录运行以下命令，按隐藏提示输入 Jupyter 地址和令牌。请将 `lab` 换成自己的 profile 名称。
+手动客户端和 MCP 共用当前用户主目录下的 `~/.vtrainrc.json`，Windows 对应 `$HOME\.vtrainrc.json`。升级旧版时请先看[配置迁移说明](docs/usage.md#配置与迁移)。已有新文件时直接使用。首次使用时，在仓库根目录运行以下命令，按隐藏提示输入 Jupyter 地址和令牌。请将 `lab` 换成自己的 profile 名称。
 
 ```sh
 cd mcp/remote-pty
@@ -47,7 +48,7 @@ codex mcp get remote-pty
 
 重新启动 Codex，用 `/mcp` 查看服务。可以直接输入「用 lab 这个 profile 列出正在运行的 VTraining 容器」，也可在提示词中显式指定 `$remote-use`。
 
-配置文件在 Windows 的 `%LOCALAPPDATA%\jupyter-shell\config.json` 或 macOS 的 `~/Library/Application Support/jupyter-shell/config.json`。文件包含明文凭据，应限制本地访问。不要把配置、真实会话输出或访问令牌提交到 Git。
+文件包含明文凭据，应限制本地访问。不要把配置、真实会话输出或访问令牌提交到 Git。克隆仓库不会同步登录信息。
 
 ## 开发与同步
 
