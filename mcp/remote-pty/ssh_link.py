@@ -15,7 +15,7 @@ from typing import Literal
 
 from filelock import FileLock
 
-Handoff = Literal["auto", "manual"]
+Handoff = Literal["auto", "manual", "exec"]
 
 class SSHError(Exception):
     """Messages must contain no terminal data or secrets."""
@@ -43,7 +43,7 @@ def target(name):
         return Target(name)
     if (not isinstance(entry, dict) or entry.get("type") != "ssh"
             or entry.get("auth", "interactive") != "interactive"
-            or entry.get("handoff", "auto") not in ("auto", "manual")
+            or entry.get("handoff", "auto") not in ("auto", "manual", "exec")
             or set(entry) - {"type", "auth", "host", "expected_host", "expected_user", "handoff"}
             or not all(isinstance(v, str) and v.isprintable() for v in entry.values())
             or not re.fullmatch(pattern, entry.get("host", ""), re.ASCII)):

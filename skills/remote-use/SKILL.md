@@ -16,9 +16,9 @@ description: 通过 remote-pty MCP 在 Windows 分屏中连接 SSH（人工认�
 正常连接只让用户在右侧面板按需完成认证。提前提醒一次即可，等待期间无需播报中间状态、询问面板内容或让用户回来确认。交接失败只说明一次工具返回的具体原因，停止轮询。不要索取登录日志，不要要求用户反复按键、清空输入或启动 Bash。空白面板不能证明 Shell 就绪。旁观失败先核实 SSH 状态，禁止自动重连。
 
 - 用户要求 SSH 时先用 `ssh_list()` 核对已有宿主。当前进程已接入用 `ssh_status(session_id)`。需要继续已分离的已认证连接时用 `ssh_resume(session_id)`。不要用 Jupyter 的 profile、attach 或 resume 工具接入 SSH。
-- 新连接只调用一次 `ssh_connect(target, policy="auto")`。目标是本机连接名、OpenSSH 别名或 user@host。用户要求保留时用 persistent。默认登录后自动交接，仅在登录提示出现时让用户在右侧自行处理，无需额外按键。对于必须保留菜单、配置了 RemoteCommand、禁止远程命令的目标，按需使用 handoff="manual"，让用户到最终主机的空闲 Bash 提示符按 Ctrl+]。不要索取、记录、转发密码或 OTP，也不要模拟交接键。
-- 默认 ssh_connect 内部等待最多 30 秒，就绪或遇到问题立即返回。仅在返回 waiting_auth（登录未确认）、authenticated（启动命令已运行）或 verifying（正在验证）时使用 `ssh_status(session_id, wait_ms=30000)` 继续等待。连续两次长等待后仍无变化时停止调用并简短报告。只在用户反馈有进展后再查。
-- handoff_required 表示未收到就绪信号或缺少 TTY，handoff_paused 表示验证失败。两者都禁止执行命令。不要主动发送探测或模拟按键。只有明确使用 manual 模式且已到达空闲 Bash 时才提示一次 Ctrl+]。用户明确要求取消才 close。收到 idle 后先核对 hostname、user、tty 和初始 cwd，目标明确就直接继续原任务。再次要求密码或 OTP 时停止自动输入。
+- 新连接只调用一次 `ssh_connect(target, policy="auto")`。目标是本机连接名、OpenSSH 别名或 user@host。用户要求保留时用 persistent。默认登录后自动交接，仅在登录提示出现时让用户在右侧自行处理，无需额外按键。所有目标默认使用普通 SSH 交互登录，不追加远程命令。禁止远程命令或 exec 无 TTY 时仍用默认 auto。仅需人工选择资产、特殊提示符或已有自定义 LocalCommand 时按需使用 handoff="manual"，让用户到最终主机的空闲 Bash 提示符按 Ctrl+]。仅明确需要且目标支持远程命令 PTY 时用 handoff="exec"。不要索取、记录、转发密码或 OTP，也不要模拟交接键。
+- 默认 ssh_connect 内部等待最多 30 秒，就绪或遇到问题立即返回。仅在返回 waiting_auth（登录未确认）、authenticated（SSH 认证成功，尚未验证 Shell）或 verifying（正在验证）时使用 `ssh_status(session_id, wait_ms=30000)` 继续等待。连续两次长等待后仍无变化时停止调用并简短报告。只在用户反馈有进展后再查。
+- handoff_required 表示未收到就绪信号或缺少 TTY，handoff_paused 表示验证失败。两者都禁止执行命令。会话记录存在不能证明底层 SSH 仍可用，不要声称连接已保留。旧宿主不会加载新版交接逻辑。不要主动发送探测或模拟按键。只有明确使用 manual 模式且已到达空闲 Bash 时才提示一次 Ctrl+]。用户明确要求取消才 close。收到 idle 后先核对 hostname、user、tty 和初始 cwd，目标明确就直接继续原任务。再次要求密码或 OTP 时停止自动输入。
 - 用返回的 session_id 和完整 profile（含 ssh: 前缀）按下文 Bash 规则执行命令。交接后原面板自动转为只读，按 q、Esc 或关闭面板仅停止旁观。空闲 30 秒自动收起。用户要求重新旁观时调用 `observe(session_id, profile=P, enabled=true)`，要求收起时用 enabled=false，P 为本次 SSH 返回的 profile。不要因此重复登录、分离或结束会话。分离时用 disconnect，明确结束才 close。不要承诺跨断网或重启恢复。
 
 ## VTraining 的 profile 选择

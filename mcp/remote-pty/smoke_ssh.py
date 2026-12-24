@@ -2,6 +2,8 @@
 import asyncio
 from pathlib import Path
 import re
+import os
+import subprocess
 import secrets
 import sys
 import tempfile
@@ -12,7 +14,7 @@ import asyncssh
 from winpty import PtyProcess
 
 from session import Session
-from ssh_host import LocalPTY, bootstrap, human, spawn, verify
+from ssh_host import ShellGate, LocalPTY, bootstrap, human, spawn, verify
 from ssh_link import SSHClients, Target, alive, path_for, read_state
 import ssh_link
 
@@ -33,19 +35,39 @@ class Fixture(asyncssh.SSHServer):
 BASH = r"C:\Program Files\Git\bin\bash.exe"
 
 
-async def fixture_shell(process):
+USER = subprocess.check_output([BASH, "--noprofile", "--norc", "-c", "whoami"], text=True).strip()
+
+
+async def fixture_shell(process, shell_only=False):
     # Only run a locally constructed fixture command. Match the complete SSH
     # exec request and restrict all input to this isolated test client.
-    nonce = re.search(r"[a-f0-9]{32}", process.command or "")
-    assert nonce and process.get_terminal_type()
-    with patch("ssh_host.secrets.token_hex", return_value=nonce[0]):
-        expected, _ = bootstrap()
-    assert process.command == expected, "OpenSSH altered the bootstrap command"
-    command = expected.replace("/etc/profile", "/dev/null").replace(
-        "~/.bash_profile ~/.bash_login ~/.profile", "/dev/null").replace(
-        "unset __rk_file", "PROMPT_COMMAND=:; unset __rk_file")
-    shell = LocalPTY(PtyProcess.spawn(
-        [BASH, "--noprofile", "--norc", "-c", command], dimensions=(40, 160)))
+    assert process.get_terminal_type()
+    if process.command is None:
+        # A shell-only gateway allocates a PTY only for SSH shell requests.
+        shell = LocalPTY(PtyProcess.spawn(
+            [BASH, "--noprofile", "--norc", "-i"], dimensions=(40, 160),
+            env=dict(os.environ, PS1=f"(test_env) {USER}@fixture:~# " if USER == "root"
+                     else f"(test_env) {USER}@fixture:~$ ", INPUTRC="/dev/null")))
+    else:
+        nonce = re.search(r"[a-f0-9]{32}", process.command or "")
+        assert nonce and process.get_terminal_type()
+        with patch("ssh_host.secrets.token_hex", return_value=nonce[0]):
+            expected, _ = bootstrap()
+        assert process.command == expected, "OpenSSH altered the bootstrap command"
+        if shell_only:
+            # Reproduce a gateway accepting PTY requests but using pipes for exec.
+            result = await asyncio.to_thread(
+                subprocess.run, [BASH, "--noprofile", "--norc", "-c", expected],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=5)
+            assert result.returncode == 1 and b"@RK_NOTTY_" in result.stdout
+            process.stdout.write(result.stdout.decode())
+            process.exit(1)
+            return
+        command = expected.replace("/etc/profile", "/dev/null").replace(
+            "~/.bash_profile ~/.bash_login ~/.profile", "/dev/null").replace(
+            "unset __rk_file", "PROMPT_COMMAND=:; unset __rk_file")
+        shell = LocalPTY(PtyProcess.spawn(
+            [BASH, "--noprofile", "--norc", "-c", command], dimensions=(40, 160)))
 
     async def output():
         while True:
@@ -64,16 +86,17 @@ async def fixture_shell(process):
         process.exit(0)
 
 
-def exercise(config):
+def exercise(config, gateway=False, expect_failure=False):
     original = PtyProcess.spawn
     dest = Target("local-test")
+    gate = ShellGate(dest) if gateway else None
 
     def isolated(argv, **kwargs):
         return original([argv[0], "-F", str(config), *argv[1:]], **kwargs)
 
-    command, marker = bootstrap()
+    command, marker = (None, None) if gate else bootstrap()
     with patch.object(PtyProcess, "spawn", side_effect=isolated):
-        pty = spawn(dest, command)
+        pty = spawn(dest, command, gate.marker if gate else None)
     seen = []
     inputs = iter(zip(("First prompt:", "Second prompt:"),
                       [answers[0] + "\r", answers[1] + "\r"]))
@@ -91,15 +114,23 @@ def exercise(config):
     try:
         deadline = time.monotonic() + 15
         confirmed = []
+        if expect_failure:
+            errors = []
+            assert not human(pty, keyboard, lambda: bool(errors) or time.monotonic() > deadline,
+                             seen.append, marker, stalled=errors.append)
+            assert errors and "no interactive TTY" in errors[0]
+            print("PASS: reproduced exec without TTY on gateway", flush=True)
+            return
         assert human(pty, keyboard, lambda: time.monotonic() > deadline, seen.append,
-                     marker, lambda: confirmed.append(True)), "login failed"
+                     marker, lambda: confirmed.append(True), gate=gate), "login failed"
         assert confirmed == [True]
         assert all(answer not in "".join(seen) for answer in answers)
         s = Session(pty, "local-test")
-        assert verify(s, dest)["tty"]
+        info = verify(s, dest)
+        assert info["tty"] and info["user"] == USER
         result = s.run("echo hello", 3000)
         assert result["output"].strip() == "hello" and result["exit_code"] == 0
-        print("PASS: OpenSSH -> interactive Bash -> verification -> command")
+        print("shell" if gate else "exec", "PASS: OpenSSH -> interactive Bash -> verification -> command")
     finally:
         pty.terminate()
 
@@ -204,8 +235,12 @@ ssh_pane.main(*sys.argv[1:])
 
 async def main():
     key = asyncssh.generate_private_key("ssh-ed25519")
+    shell_only = False
+    async def serve(process):
+        await fixture_shell(process, shell_only)
+
     async with asyncssh.listen("127.0.0.1", 0, server_factory=Fixture, server_host_keys=[key],
-                               process_factory=fixture_shell, line_editor=False) as server:
+                               process_factory=serve, line_editor=False) as server:
         with tempfile.TemporaryDirectory() as tmp:
             port = server.get_port()
             hosts = Path(tmp) / "known_hosts"
@@ -215,6 +250,9 @@ async def main():
                               f'  UserKnownHostsFile "{hosts.as_posix()}"\n  StrictHostKeyChecking yes\n'
                               "  PreferredAuthentications keyboard-interactive\n  User local\n")
             await asyncio.to_thread(exercise, config)
+            shell_only = True
+            await asyncio.to_thread(exercise, config, False, True)
+            await asyncio.to_thread(exercise, config, True)
             if "--panes" in sys.argv:
                 await asyncio.to_thread(pane_test, config)
 

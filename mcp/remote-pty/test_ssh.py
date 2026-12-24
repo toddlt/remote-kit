@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from filelock import Timeout
 from session import Session
-from ssh_host import Host, LocalPTY, ProbeError, bootstrap, human, verify
+from ssh_host import ShellGate, Host, LocalPTY, ProbeError, bootstrap, human, verify
 from ssh_link import SSHClients, SSHError, Target, path_for, pipe, publish, target
 from test_observer import EchoPTY
 
@@ -58,6 +58,36 @@ class SSHTests(unittest.TestCase):
         self.assertTrue(verify(s, Target("fixture"))["tty"])
         self.assertEqual(s.run("false", 3000)["exit_code"], 1)
         self.assertEqual(s.run("echo user@host", 3000)["output"].strip(), "user@host")
+
+    def test_auto_shell_only_after_local_auth_and_prompt(self):
+        gate = ShellGate(Target("arbitrary-alias"))
+        confirmed = Mock()
+        for text in ("root@host:~# ", "Password: ", "OTP: ", "RK_AUTH_0000"):
+            gate.feed(text, confirmed)
+            self.assertIsNone(gate.match_at)
+        confirmed.assert_not_called()
+        self.assertEqual(gate.tail, "")
+        self.assertEqual(gate.feed("\n" + gate.marker[:9], confirmed), "\n")
+        self.assertEqual(gate.feed(gate.marker[9:] + "\r\n", confirmed), "\r\n")
+        confirmed.assert_called_once()
+        for text in ("# ", "$ ", "Choose asset: ", "Password: ", "user@box:~$ echo hello"):
+            gate.feed("\n" + text, confirmed)
+            self.assertIsNone(gate.match_at)
+        for text in ("(env) root@server-2:~# ", "[alice@node work]$ ",
+                     "\033[32mbob@node\033[0m:/work$ "):
+            gate.feed("\r\n" + text, confirmed)
+            self.assertIsNotNone(gate.match_at)
+            gate.typed()
+            self.assertIsNone(gate.match_at)
+
+    def test_shell_gate_no_probe_during_menu_or_typing(self):
+        gate = ShellGate(Target("other"))
+        pty = Mock(buffer=Queue())
+        pty.buffer.put(gate.marker + "\nroot@host:~# ")
+        pty.buffer.put("\nSelect a machine: ")
+        keys = iter([None, "\x1c"])
+        self.assertFalse(human(pty, lambda: next(keys), lambda: False, Mock(), gate=gate))
+        pty.send.assert_not_called()
 
     def test_input(self):
         pty = Mock(buffer=Queue())

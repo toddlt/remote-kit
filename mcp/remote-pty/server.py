@@ -69,7 +69,9 @@ def tool(fn):
 def ssh_connect(target: str, policy: Policy = "auto", handoff: Handoff | None = None,
                 wait_ms: int = 30000) -> dict[str, object]:
     """Start OpenSSH. User handles any login prompts in the pane. Automatic Bash handoff by default.
-    Use manual for menu gateways or existing RemoteCommand. Waits up to 30s for verified idle or a problem. Use wait_ms=0 to return immediately.
+    Default auto requests a normal interactive shell without appending any remote command.
+    Use manual for menus or exec only for servers providing a PTY to remote commands.
+    Waits up to 30s for verified idle or a problem. Use wait_ms=0 to return immediately.
     """
     result = ssh.open(name=target, policy=policy, handoff=handoff)
     if wait_ms > 0 and result["status"] in STARTING:

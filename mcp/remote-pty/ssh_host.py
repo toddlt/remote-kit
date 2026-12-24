@@ -5,6 +5,7 @@ from multiprocessing import AuthenticationError
 from multiprocessing.connection import Listener
 from pathlib import Path
 import queue
+import re
 import secrets
 import shlex
 import sys
@@ -90,7 +91,7 @@ def bootstrap():
     return command, "@RK_READY_" + nonce + "@"
 
 
-def spawn(dest, command=None):
+def spawn(dest, command=None, local_marker=None):
     from winpty import PtyProcess
     exe = Path(os.environ["SystemRoot"]) / "System32/OpenSSH/ssh.exe"
     if not exe.is_file():
@@ -99,13 +100,61 @@ def spawn(dest, command=None):
     for k in ("JUPYTER_URL", "JUPYTER_TOKEN"):
         env.pop(k, None)
     args = [str(exe), "-tt", "-o", "EscapeChar=none", "--", dest.host]
+    if local_marker:
+        # Fixed local echo only. No remote command, no user-supplied shell text.
+        if command or not re.fullmatch(r"RK_AUTH_[0-9a-f]{32}", local_marker):
+            raise ValueError("Invalid shell setup")
+        args[1:1] = ["-o", "PermitLocalCommand=yes", "-o", "LocalCommand=echo " + local_marker]
     if command:
         args.append(command)
     return LocalPTY(PtyProcess.spawn(args, env=env, dimensions=(40, 160)))
 
 
-def human(pty, read, cancelled, display, marker=None, authenticated=None, stalled=None):
-    """Require a fresh shell marker or an explicit local handoff. Never guess from prompts."""
+class ShellGate:
+    """For shell-only gateways. Never examine pre-auth text for a prompt."""
+    def __init__(self, dest):
+        self.marker = "RK_AUTH_" + secrets.token_hex(16)
+        user = re.escape(dest.expected_user) if dest.expected_user else r"[\w.-]+"
+        identity = user + r"@[\w.-]+"
+        # Default Debian/Ubuntu and RHEL prompts, including environment prefixes.
+        # The command probe still checks the actual host/user; PS1 is not trusted.
+        self.prompt = re.compile(
+            r"(?:\([^()\r\n]{1,100}\) *)*(?:" + identity +
+            r":(?:~|/)[^#$\r\n]*|\[" + identity + r" [^\]\r\n]+\])[#$] *")
+        self.pending = ""
+        self.tail = ""
+        self.started = None
+        self.match_at = None
+
+    def feed(self, block, authenticated):
+        visible = block
+        if self.started is None:
+            text = self.pending + block
+            before, found, block = text.partition(self.marker)
+            self.pending = ""
+            if not found:
+                # Hold only a possible fragment of our own LocalCommand marker.
+                pos = text.rfind(self.marker[0])
+                if pos >= 0 and self.marker.startswith(text[pos:]):
+                    self.pending = text[pos:]
+                    return text[:pos]
+                return text
+            visible = before + block
+            self.started = time.monotonic()
+            if authenticated:
+                authenticated()
+        self.tail = (self.tail + block)[-4096:]
+        line = clean(self.tail).rsplit("\n", 1)[-1]
+        self.match_at = time.monotonic() if self.prompt.fullmatch(line) else None
+        return visible
+
+    def typed(self):
+        self.tail = ""
+        self.match_at = None
+
+
+def human(pty, read, cancelled, display, marker=None, authenticated=None, stalled=None, gate=None):
+    """Gate verification on authenticated shell readiness or an explicit manual handoff."""
     deadline = time.monotonic() + 600
     pending = ""
     login = marker.replace("@RK_READY_", "@RK_LOGIN_") if marker else None
@@ -125,10 +174,13 @@ def human(pty, read, cancelled, display, marker=None, authenticated=None, stalle
                 break
             if block is None:
                 return False
+            if gate:
+                display(clean(gate.feed(block, authenticated)))
+                continue
             text = pending + block
             if marker:
                 if notty and notty in text:
-                    reason = "Remote command has no interactive TTY. Use manual mode on the next connection."
+                    reason = "Remote command has no interactive TTY. No usable session. Use default auto mode."
                     if stalled:
                         stalled(reason)
                     display(f"\n  {reason}\n  Cancel with Ctrl+\\.\n")
@@ -160,7 +212,18 @@ def human(pty, read, cancelled, display, marker=None, authenticated=None, stalle
         if chars == "" or chars == "\x1c":
             return False
         if chars and "\x1d" not in chars:
+            if gate:
+                gate.typed()
             pty.send(chars)
+        elif gate and gate.started is not None and pty.buffer.empty():
+            now = time.monotonic()
+            if gate.match_at is not None and now - gate.match_at >= 0.5:
+                return not cancelled()
+            if stalled and now - gate.started > 15:
+                reason = "SSH authenticated. Waiting for a recognizable interactive shell prompt."
+                stalled(reason)
+                display(f"\n  {reason}\n")
+                stalled = None
     return False
 
 
@@ -317,17 +380,19 @@ def run(sid, name, policy, handoff_mode):
     try:
         if cancel.exists():
             return
-        command, marker = bootstrap() if handoff_mode == "auto" else (None, None)
-        hint = ("Automatic handoff. Respond only to login prompts." if marker else
+        command, marker = bootstrap() if handoff_mode == "exec" else (None, None)
+        gate = ShellGate(dest) if handoff_mode == "auto" else None
+        hint = ("Automatic handoff. Respond only to login prompts." if marker or gate else
                 "Manual handoff: at the final idle Bash prompt press Ctrl+].")
         display(f"\n  SSH  /  {dest.host}\n  {hint}\n"
                 "  Ctrl+\\ or closing this pane cancels login.\n\n")
-        pty = spawn(dest, command)
+        pty = spawn(dest, command, gate.marker if gate else None)
         state("waiting_auth")
         keys = Frames(sys.stdin.buffer)
         while human(pty, keys.read_key, cancel.exists, display, marker,
                     lambda: state("authenticated"),
-                    lambda reason: state("handoff_required", reason=reason)):
+                    lambda reason: state("handoff_required", reason=reason), gate):
+            gate = None
             marker = None  # After a failed check, only a human may retry.
             state("verifying")
             send_frame(sys.stdout.buffer, {"verifying": True,
