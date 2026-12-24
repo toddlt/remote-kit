@@ -23,6 +23,26 @@ def quit_pressed():
     return False
 
 
+def render(event):
+    kind, raw, dropped, stamp = event
+    now = datetime.datetime.fromtimestamp(stamp).strftime("%H:%M:%S")
+    text = clean(raw)
+    if dropped:
+        print(f"\n[skipped {dropped} characters]")
+    if kind == "command":
+        print(f"\n\033[96m{now}  $ {text}\033[0m")
+    elif kind == "output":
+        print(text, end="")
+    elif kind == "exit":
+        color = 92 if text.startswith("0 ") else 93
+        print(f"\n\033[{color}m{now}  exit {text}\033[0m")
+    elif kind == "end":
+        return
+    else:
+        print(f"\n{now}  {text}")
+    sys.stdout.flush()
+
+
 def show(port, ticket):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
         conn.sendall(ticket.encode("ascii"))
@@ -45,22 +65,9 @@ def show(port, ticket):
                         print(f"  {clean(key):<10} {clean(val)}")
                     print("  " + "─" * 36)
                     continue
-                kind, raw, dropped, stamp = event
-                now = datetime.datetime.fromtimestamp(stamp).strftime("%H:%M:%S")
-                text = clean(raw)
-                if dropped:
-                    print(f"\n[skipped {dropped} characters]")
-                if kind == "command":
-                    print(f"\n\033[96m{now}  $ {text}\033[0m")
-                elif kind == "output":
-                    print(text, end="")
-                elif kind == "exit":
-                    color = 92 if text.startswith("0 ") else 93
-                    print(f"\n\033[{color}m{now}  exit {text}\033[0m")
-                elif kind == "end":
+                if event[0] == "end":
                     return
-                else:
-                    print(f"\n{now}  {text}")
+                render(event)
             sys.stdout.flush()
     return False
 

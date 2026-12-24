@@ -2,6 +2,8 @@
 
 本文面向要维护、移植或扩展 Remote Kit 的开发者。安装见 [README](../README.md)，工具参数、配置迁移和排障见[使用说明](usage.md)。
 
+下图展示 Jupyter 路径。Windows SSH 的宿主进程、认证隔离和交接流程见 [SSH 设计](ssh.md)。
+
 ## 最初的问题
 
 在 Windows 上排查一组 VTraining 推理容器时，开发者通常先选 Jupyter 环境，查看任务，进入 worker，激活 Python 环境，然后反复查看 XPU、修改启动参数、重启服务、跟踪日志。这些操作共享同一个工作目录和 Shell 状态。
@@ -18,7 +20,8 @@ Remote Kit 希望让人和 Agent 都能持续操作远程环境。Agent 通过 M
 | 交互执行 | 独立 Bash PTY、增量输出、退出码、Ctrl+C、多行命令 | 依赖 Bash 提示符机制，未适配任意 Shell |
 | 会话管理 | 同一 worker 可开多个 PTY，退出时按策略回收，跨进程恢复有记录的终端 | 原 session_id 失效，恢复依赖本机记录和 Jupyter 回放 |
 | 实时旁观 | Windows Terminal 只读分屏、操作耗时和状态 | 仅显示加入后的命令和输出，无法重建全屏应用画面 |
-| 跨平台 | Python 实现和依赖锁文件，提供 macOS 安装步骤 | 目前实机验证覆盖 Windows，Ghostty、SSH、Relay、ttyd 接入仍在规划中 |
+| SSH | Windows OpenSSH、ConPTY、Ctrl+] 交接和重连 | 需要原宿主面板存活，企业登录待实机验证 |
+| 跨平台 | Python 实现和依赖锁文件，提供 macOS 安装步骤 | 目前实机验证覆盖 Windows，Ghostty、Relay、ttyd 接入仍在规划中 |
 
 ## 架构与职责
 
@@ -91,7 +94,7 @@ Observer 订阅本地解析后的事件。它无需第二条远程连接，也�
 | 顺序 | 工作 | 完成时应能验证 |
 | --- | --- | --- |
 | 1 | macOS Ghostty 启动器，再评估 WezTerm | 本机右侧分屏显示同一事件流，焦点返回原面板，关闭旁观不打断任务 |
-| 2 | SSH 与本地 PTY 适配器 | 在授权目标上保留目录、交互输入和退出码，连接断开后准确报告会话状态 |
+| 2 | Windows SSH 实机验证与 macOS PTY 移植 | 在授权目标上保留目录、交互输入和退出码，连接断开后准确报告会话状态 |
 | 3 | 按需接入 Relay、JumpServer 和现有 ttyd 服务 | 复用平台支持的登录、MFA 和审计流程，确认最终目标后才执行命令 |
 | 4 | 多 Shell、全屏查看与人工接管 | 正确处理终端尺寸、屏幕状态、控制权交接，任一时刻只允许一个写入方 |
 | 5 | 按实际需求引入独立守护进程 | 重启 Agent 后能找到原会话，并验证本地访问控制、超时回收与故障恢复 |

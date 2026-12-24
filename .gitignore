@@ -19,6 +19,7 @@ Thumbs.db
 *.pfx
 config.json
 .vtrainrc.json*
+.remote-kit/
 credentials*.json
 .codex/
 .local/
