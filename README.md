@@ -2,6 +2,8 @@
 
 让 Codex 在远程容器里复用同一个交互式 Bash，会话内保留工作目录和环境变量。Windows Terminal 可以在右侧打开只读面板，实时查看命令、输出和退出码。
 
+默认退出策略为 `auto`。正常结束 MCP 时回收空闲的 worker 终端，保留仍有工作的终端。可以直接说「保留这个会话，下次继续」或「看看上次留下的会话」。详见[退出与恢复](docs/usage.md#退出与恢复)。
+
 - [remote-use 技能](skills/remote-use/SKILL.md) 负责选择 profile、管理会话和调用工具。
 - [remote-pty MCP](mcp/remote-pty/) 通过 stdio 提供任务发现、容器连接、命令执行、交互输入和旁观工具。
 - [使用与架构说明](docs/usage.md) 介绍会话生命周期、输出限制和扩展接口。

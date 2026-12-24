@@ -29,12 +29,31 @@
 3. exec_command(session_id, command) 在同一个 Bash 中执行，支持多行和 heredoc。默认等待 1 秒，最多等待 30 秒。超时返回 running，远程命令继续执行。
 4. write_stdin(session_id) 轮询。传 chars 可以向前台程序发送原始字符，回车用 CR，中断用 Ctrl+C。每次读取最多 131072 字符。more 为真时继续读取。每个会话缓存最新 262144 字符，dropped_chars 表示未读内容被覆盖的字符数。标准输出和错误共用 PTY，保留 ANSI 控制符。
 5. idle 时检查 exit_code。长服务保持前台运行，另开会话调试。空闲时的后台输出不会收集。disconnected 表示连接已丢失，先检查远程状态，避免重复执行。
-6. close 结束当前终端。disconnect 保留终端，记下 terminal_id 和容器名。正常退出 MCP 时管理终端会关闭，worker 会断开保留。远程平台可能回收空闲终端。
+6. close 结束当前终端。disconnect 保留终端，记下 profile、terminal_id 和容器名。正常退出 MCP 时管理终端会关闭，worker 按策略处理。远程平台可能回收空闲终端。
 7. attach(container, terminal_id) 会发送探测命令，只用于本人创建且确认停在 Bash 提示符的 MCP 终端。前台任务仍在运行或状态不明时，先用原客户端查看。多人连接约定同一时间只由一人输入。
 
 ```powershell
 uv run xterm.py attach TERMINAL_ID --profile lab
 ```
+
+## 退出与恢复
+
+创建时使用 `connect(container, profile="lab", policy="auto")`。当前会话可以通过 `set_policy(session_id, policy="persistent", profile="lab")` 更改退出行为。只在 MCP 正常收到退出信号并完成清理时生效，结束单轮对话不会触发清理。
+
+| 策略 | 正常退出时的行为 |
+| --- | --- |
+| `auto`（默认） | 关闭空闲且没有已知 Bash 作业的终端。前台命令仍运行或上次返回提示符时 `jobs -p` 非空则分离保留 |
+| `persistent` | 即使空闲也保留。适合保留环境、人工接管和服务调试 |
+| `ephemeral` | 关闭仍连接的终端，包括正在运行的前台工作。仅用于可中断的临时任务 |
+
+后台作业状态在命令结束时采样，不检测已脱离 Bash 的进程或人工在另一个客户端输入的命令。对重要任务请显式设置 `persistent`。已断线的终端不按旧编号自动删除。显式 `close` 和 `disconnect` 优先于退出策略。保留终端不能阻止平台主动回收，也不会让本地 MCP 常驻。
+
+1. 用 `list_sessions(profile="lab")` 查看当前进程的会话。用 `list_saved(profile="lab")` 查本机其他未被占用的记录。后者不连接远程，`last_state` 仅供参考，异常退出后可能显示 `unknown`。
+2. 选定记录，调用 `resume(container, terminal_id, record_id, profile="lab")`。工具不发 Shell 输入，只在 Jupyter 回放中匹配原命令标记。返回新的 session_id，沿用原策略，也可以显式指定新策略。用 `write_stdin` 空输入读完回放，注意内容可能重复或不完整。
+3. 若日志过多导致标记被挤出回放、平台已回收或地址已变，恢复可能失败。不要按编号直接删除。确认原终端已停在空闲 Bash 后才考虑 `attach`。已恢复且确定不再需要的终端可用 `close` 结束。
+4. 失效的记录可用 `forget_saved(terminal_id, record_id, profile="lab")` 移除。该操作不会连接或终止远程终端。
+
+记录位于 `~/.remote-kit/sessions/`，按 profile 和终端编号隔离。本机进程通过文件锁避免重复接管。记录包含容器名、主机、策略、时间、服务地址摘要和恢复标记，不存储令牌、命令或日志。不要上传该目录。升级前的会话没有恢复记录。强制终止进程、机器断电或清理超时可能留下远端终端，不能保证 `ephemeral` 一定回收。
 
 ## Windows Terminal 只读旁观
 
@@ -53,6 +72,8 @@ codex mcp add remote-pty -- "$PWD\.venv\Scripts\python.exe" "$PWD\server.py"
 ```
 
 `uv run smoke.py WORKER_NAME PROFILE` 使用真实的 MCP stdio 客户端和两个新 worker PTY 测试隔离、交互、中断、分页、中文、多行命令和重新连接。只对有权限的运行中 worker 执行。
+
+`uv run smoke_lifecycle.py WORKER_NAME PROFILE` 用两个 MCP 进程和四个独立测试终端验证退出策略、目录保留和前台任务恢复。升级后先执行 `uv sync --locked` 安装文件锁依赖。
 
 ## 扩展
 

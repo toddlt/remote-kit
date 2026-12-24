@@ -18,7 +18,7 @@ class PTY(Protocol):
 
 
 class Session:
-    def __init__(self, pty: PTY, target: str):
+    def __init__(self, pty: PTY, target: str, replay_key=None):
         self.pty, self.target = pty, target
         self.lock = threading.Lock()
         self.cv = threading.Condition()
@@ -33,6 +33,11 @@ class Session:
         self.observer = None
         self.observer_lock = threading.Lock()
         self.started = 0
+        self.background = False
+        self.checkpoint = None
+        self.replaying = bool(replay_key)
+        if replay_key:
+            self._expect(replay_key)
         threading.Thread(target=self._receive, daemon=True).start()
         threading.Thread(target=self._heartbeat, daemon=True).start()
 
@@ -80,20 +85,39 @@ class Session:
         self.dropped += max(0, len(self.buffer) - 262144)
         self.buffer = self.buffer[-262144:]
 
+    def _expect(self, key):
+        self.key = key
+        self.begin = "\x1eB" + key + "\x1f"
+        self.end = re.compile("\x1eE" + re.escape(key) + r":(\d{1,3})(:jobs)?\x1f")
+        self.pending = ""
+        self.state, self.code = "running", None
+        self.started = time.monotonic()
+
+    def replay_verified(self, timeout=3):
+        """Do not write to a recovered terminal until a known frame is replayed."""
+        with self.cv:
+            self.cv.wait_for(lambda: not self.begin or self.stop.is_set(), timeout)
+            return not self.begin and not self.stop.is_set()
+
     def _feed(self, data):
         data = self.pending + data
         self.pending = ""
         if self.begin:
             _, found, tail = data.partition(self.begin)
             if not found:
-                self.pending = data[-len(self.begin):]
-                return
+                # A busy PTY may have evicted the beginning of the command.
+                end = self.end.search(data) if self.replaying else None
+                if not end:
+                    self.pending = data[-64:]
+                    return
+                tail = data[end.start():]
             self.begin = None
             data = tail
         match = self.end.search(data)
         if match:
             self._append(data[:match.start()])
             self.code = int(match[1])
+            self.background = bool(match[2])
             self.emit("exit", f"{self.code}  ·  {time.monotonic() - self.started:.2f}s")
             self.state = "idle"
             self.cv.notify_all()
@@ -119,11 +143,10 @@ class Session:
             with self.cv:
                 if self.state != "idle" or self.buffer:
                     raise ValueError("Session busy, disconnected or output unread. Poll write_stdin.")
-                self.begin = "\x1eB" + key + "\x1f"
-                self.end = re.compile("\x1eE" + key + r":(\d{1,3})" + "\x1f")
-                self.pending = ""
-                self.state, self.code = "running", None
-                self.started = time.monotonic()
+                if self.checkpoint:
+                    self.checkpoint(key)
+                self.replaying = False
+                self._expect(key)
                 self.emit("command", command)
             # Keep control characters out of readline. Chunk below canonical line limits.
             lines = []
@@ -140,7 +163,8 @@ class Session:
             lines.append(
                 " PROMPT_COMMAND='__mcp_done \"$?\"'; "
                 " __mcp_done(){ unset PROMPT_COMMAND; "
-                f"printf '\\036E%s:%s\\037' {key} \"$1\"; }}; "
+                'local __mcp_jobs=""; [[ -n $(jobs -p) ]] && __mcp_jobs=:jobs; '
+                f"printf '\\036E%s:%s%s\\037' {key} \"$1\" \"$__mcp_jobs\"; }}; "
                 f"printf '\\036B%s\\037' {key}; "
                 f"eval -- {source}\r"
             )

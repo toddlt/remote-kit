@@ -26,6 +26,13 @@ description: 通过 remote-pty MCP 按 Jupyter profile 查询 VTraining 任务�
 - 新建连接用 `connect(container, profile=P)`，传完整运行中容器名。目标有歧义时先查清单，仍无法确定就询问用户。核对返回的容器、主机、工作目录和环境。后续调用使用 `session_id`。同一容器需要同时运行服务和检查日志时另开一个会话。
 - Shell 会保留目录和环境变量。连续调试时复用，切换任务时核对当前状态。不要打断其他工作或读取无关会话的输出。
 
+## 退出策略与跨进程恢复
+
+- 新会话默认 `policy="auto"`。正常退出 MCP 时回收空闲终端，保留运行中或上次命令结束时 Bash 仍有后台作业的终端。用户明确要求临时会话随退出销毁才使用 `ephemeral`，它也会终止前台工作。
+- 服务、人工接管、跨天调试或指定保留的环境使用 `persistent`。已有会话可调用 `set_policy(session_id, policy="persistent", profile=P)`，无需重连。切勿用 `close` 覆盖用户的保留意图。
+- 用户要求继续上次工作时先查当前会话，再用 `list_saved(profile=P)` 查本机未占用的记录。核对容器和编号，按 `resume(container, terminal_id, record_id, profile=P)` 恢复。记录不是实时状态。核对新 session_id、status 和 unread_chars，使用空输入轮询回放，可能重复或缺失部分输出。不要重跑原命令。
+- 恢复失败时先核实状态，不要对未知终端写入或删除。仅对确认已失效或明确要求移除的记录用 `forget_saved(terminal_id, record_id, profile=P)`，只清本地记录。要关闭保留的远程会话，先验证恢复成功再按用户意图调用 `close`。
+
 ## Windows Terminal 自动旁观
 
 在本机 Windows Terminal 中，默认对本次操作的主 worker 自动分屏。仅查任务或容器清单、用户要求不分屏、或环境不支持时跳过。连接、恢复或复用会话后，在第一条业务命令前调用 `observe(session_id, profile=P)`，已显示 `observing=true` 的会话直接复用。多个 worker 时按用户指定选择旁观目标，避免反复拆分窗口。用户关闭面板后不要在本次任务中自动重开。
@@ -45,6 +52,6 @@ description: 通过 remote-pty MCP 按 Jupyter profile 查询 VTraining 任务�
 
 只读旁观无需手动加入。用户要求手动接管时，告知 profile、完整容器名和 `terminal_id`，停止写入并保留会话。
 
-完成一次性任务后用 `close(session_id, profile=P)` 关闭自己新建且不再需要的空闲会话。保留用户已有会话和需要继续运行的任务。要分离时用 `disconnect(session_id, profile=P)`，记录并告知容器名及 `terminal_id`。
+完成一次性任务后用 `close(session_id, profile=P)` 关闭自己新建且不再需要的空闲会话，先核对没有后台作业。保留用户已有会话和需要继续运行的任务。要分离时用 `disconnect(session_id, profile=P)`，记录并告知容器名及 `terminal_id`。
 
 仅在确认原 MCP 终端已停在空闲 Bash 提示符时使用 `attach(container, terminal_id, profile=P)`，它会写入验证命令。恢复后使用新返回的 `session_id`。对前台任务或状态不明的终端，不要盲目接入。

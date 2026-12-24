@@ -16,7 +16,7 @@ Remote Kit 希望让人和 Agent 都能持续操作远程环境。Agent 通过 M
 | --- | --- | --- |
 | 目标发现 | 按 profile 查询 VTraining 任务和 worker | 依赖 Jupyter 外层环境中的 VTraining CLI |
 | 交互执行 | 独立 Bash PTY、增量输出、退出码、Ctrl+C、多行命令 | 依赖 Bash 提示符机制，未适配任意 Shell |
-| 会话管理 | 同一进程管理多个 worker，同一 worker 可开多个 PTY | MCP 进程重启后本地会话表消失 |
+| 会话管理 | 同一 worker 可开多个 PTY，退出时按策略回收，跨进程恢复有记录的终端 | 原 session_id 失效，恢复依赖本机记录和 Jupyter 回放 |
 | 实时旁观 | Windows Terminal 只读分屏、操作耗时和状态 | 仅显示加入后的命令和输出，无法重建全屏应用画面 |
 | 跨平台 | Python 实现和依赖锁文件，提供 macOS 安装步骤 | 目前实机验证覆盖 Windows，Ghostty、SSH、Relay、ttyd 接入仍在规划中 |
 
@@ -47,6 +47,7 @@ flowchart TD
 | --- | --- |
 | [SKILL.md](../skills/remote-use/SKILL.md) | 目标选择、会话复用、何时分屏、何时结束。用户只查清单时无需进入 worker |
 | [server.py](../mcp/remote-pty/server.py) | MCP 工具、profile 解析、管理终端缓存、worker 注册表和生命周期 |
+| [lifecycle.py](../mcp/remote-pty/lifecycle.py) | 退出策略、原子写入恢复记录和跨进程文件锁 |
 | [session.py](../mcp/remote-pty/session.py) | PTY 协议、Bash 命令边界、输入和轮询、缓冲、心跳及事件发布 |
 | [transport.py](../mcp/remote-pty/transport.py) | Jupyter 终端创建和接入、WebSocket 帧、进入 VTraining worker |
 | [xterm.py](../mcp/remote-pty/xterm.py) | 配置读写、Jupyter HTTP 和 WebSocket 客户端，也提供手动 CLI |
@@ -59,7 +60,7 @@ flowchart TD
 3. **进容器。** `connect` 创建 Jupyter 终端，外层 Shell 用 `exec vtraining exec` 进入指定 worker。成功后外层 Shell 已被替换，worker 退出不会自动回到可执行命令的管理节点。连接时探测 Bash、TTY、主机、目录、用户和 Conda 环境。主机可能承载多个容器，不能仅按主机名选目标。
 4. **看操作。** Windows 上技能对主 worker 调用 `observe`。这个动作由技能决定，直接使用 MCP 的调用方可以跳过。观察失败不会销毁远程会话。
 5. **运行和继续。** `exec_command` 在当前 Bash 中执行，使用随机帧标记和 `PROMPT_COMMAND` 读取退出码。较长命令和多行脚本分块编码传输。命令等待窗口结束时可能仍在运行，继续用 `write_stdin` 读取或输入。分页读取不会重复执行。每个 PTY 同一时刻只跑一个前台命令。服务占用前台时另开 PTY 做检查。
-6. **结束或保留。** `close` 结束远程终端，`disconnect` 只断开本地连接。正常退出 MCP 时管理终端会关闭，worker 终端会分离，实际保留时间取决于 Jupyter 服务。网络异常时命令可能还在运行，先核实状态再决定是否重试。
+6. **结束或保留。** `close` 结束远程终端，`disconnect` 只断开本地连接。正常退出 MCP 时并行清理管理终端和 worker，默认只回收已知空闲且没有 Bash 作业的 worker。详见[退出与恢复](usage.md#退出与恢复)。网络异常时命令可能还在运行，先核实状态再决定是否重试。
 
 ### 哪个 ID 可以复用
 
@@ -69,6 +70,9 @@ flowchart TD
 | container | 目标平台中的完整 worker 名称 | 确认要进入的容器，相同容器可有多条 Shell 会话 |
 | session_id | 当前 MCP 进程 | 执行、轮询、旁观和关闭，服务重启后不可沿用 |
 | terminal_id | 对应 Jupyter 服务的终端生命周期 | 配合原 profile 和容器名恢复。不同服务可能分配相同编号 |
+| record_id | 本机的一条恢复记录 | 区分终端编号复用前后的记录，恢复或清理前核对 |
+
+每次发送命令前，MCP 将随机帧标记写入本地记录。恢复时按 profile 和编号加锁，校验记录和服务地址摘要，再从回放匹配该命令的开始或结束帧。`resume` 不需要向前台进程发送输入，也不重跑命令。没有匹配帧时保留原记录并拒绝恢复。文件锁只协调同一台机器上的 MCP，手动客户端和其他机器仍需协调输入权。
 
 MCP 的 `attach` 会写入探测命令，并校验之前设置的 worker 标记。只有已知停在空闲 Bash 提示符的 MCP 终端适合这样恢复。前台程序仍在运行时，探测文本会成为程序输入。可由开发者通过手动客户端先查看现场，接管前约定谁负责输入。
 

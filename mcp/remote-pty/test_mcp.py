@@ -21,7 +21,8 @@ class MCPContract(unittest.IsolatedAsyncioTestCase):
                 tools = {t.name: t.inputSchema for t in (await client.list_tools()).tools}
                 required = {"list_jobs", "list_containers", "connect", "attach",
                             "list_sessions", "exec_command", "write_stdin",
-                            "disconnect", "close", "observe"}
+                            "disconnect", "close", "observe", "set_policy",
+                            "list_saved", "resume", "forget_saved"}
                 for name in required:
                     self.assertIn("profile", tools[name]["properties"])
                 profiles = await client.call_tool("list_profiles", {})

@@ -1,15 +1,20 @@
 """Persistent worker PTYs over MCP stdio."""
 import asyncio
+import logging
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from functools import wraps
+from hashlib import sha256
 import secrets
 import threading
 
+from filelock import Timeout
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
-from session import Session
+from lifecycle import Policy, Record, saved, should_close
 from observer import Observer
+from session import Session
 from transport import checked, open_pty, profile_info
 
 sessions = {}
@@ -23,12 +28,15 @@ async def lifetime(app):
     try:
         yield {}
     finally:
-        for session in list(sessions.values()):
-            with suppress(Exception):
-                session.shutdown(False)
-        for control in controls.values():
-            with suppress(Exception):
-                control.shutdown(True)
+        # Stdio clients grant a short grace period after EOF.
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            futures = [pool.submit(finish, s, None) for s in list(sessions.values())]
+            futures.extend(pool.submit(c.shutdown, True) for c in controls.values())
+            for future in futures:
+                if future.exception():
+                    logging.warning("Terminal cleanup incomplete. Check saved sessions.")
+        sessions.clear()
+        controls.clear()
 
 
 mcp = FastMCP("remote-pty", lifespan=lifetime)
@@ -39,6 +47,8 @@ def tool(fn):
     async def call(*args, **kwargs):
         try:
             return await asyncio.to_thread(fn, *args, **kwargs)
+        except Timeout:
+            raise ToolError("Terminal in use by another local session.") from None
         except ToolError:
             raise
         except Exception as exc:
@@ -95,44 +105,126 @@ def list_containers(job: str, profile: str | None = None) -> dict[str, object]:
     return discover("vtraining show " + checked(job), profile)
 
 
-def create(container, profile, terminal_id=None):
-    checked(container)
-    with open_pty(profile, container, terminal_id) as pty:
-        s = Session(pty, container)
-        tag = (f'test "$__mcp_worker" = {container}' if terminal_id
-               else f"__mcp_worker={container}")
-        result = s.run(f'{tag} && test -n "$BASH_VERSION" && test -t 0 && '
-                       'hostname && pwd && whoami && tty && echo "$CONDA_DEFAULT_ENV"',
-                       10000)
-        info = result["output"].splitlines()
-        if (result["exit_code"] != 0 or len(info) < 5 or "virtual-exec-node" in info[0]
-                or "vritual-exec-node" in info[0]):
-            raise ToolError("Worker verification failed. Check target and idle Bash prompt.")
-        sid = secrets.token_hex(6)
-        s.hostname = info[0]
-        with registry:
-            sessions[sid] = s
-        return dict(profile=pty.profile, session_id=sid, terminal_id=pty.name, container=container,
-                    hostname=info[0], cwd=info[1], user=info[2], tty=info[3],
-                    conda_env=info[4], status=s.state)
+def finish(s, terminate):
+    """Explicit close/disconnect override the policy used for normal MCP exit."""
+    record = s.record
+    try:
+        with s.cv:
+            state, background = s.state, s.background
+            if terminate is None:
+                terminate = should_close(s.policy, state, background)
+        if not terminate:
+            record.save(last_state=state, background=background)
+        s.shutdown(terminate)
+        if terminate:
+            record.forget()
+    finally:
+        record.release()
 
 
-@tool
-def connect(container: str, profile: str | None = None) -> dict[str, object]:
-    """Open a persistent Bash PTY in an exact running worker. Pass the discovery profile. Reuse session_id."""
-    return create(container, resolve(profile))
-
-
-@tool
-def attach(container: str, terminal_id: str, profile: str | None = None) -> dict[str, object]:
-    """Reattach a detached MCP worker ONLY at an idle Bash prompt. Sends a verification command."""
-    profile = resolve(profile)
-    checked(terminal_id)
+def register(s, record, policy, host):
+    sid = secrets.token_hex(6)
+    s.hostname, s.record, s.policy = host, record, policy
+    record.save(container=s.target, policy=policy, key=s.key, host=host,
+                endpoint=sha256(s.pty.server.base.encode()).hexdigest(),
+                last_state="unknown", background=s.background)
+    s.checkpoint = lambda key: record.save(key=key, last_state="unknown")
     with registry:
-        if any(s.pty.profile == profile and s.pty.name == terminal_id and not s.stop.is_set()
-               for s in sessions.values()):
-            raise ToolError("Terminal already attached")
-        return create(container, profile, terminal_id)
+        sessions[sid] = s
+    return dict(profile=s.pty.profile, session_id=sid, terminal_id=s.pty.name,
+                record_id=record.data["record_id"], policy=policy, container=s.target,
+                hostname=host, status=s.state, unread_chars=len(s.buffer))
+
+
+def create(container, profile, terminal_id=None, policy=None, resume_id=None):
+    checked(container)
+    record = None
+    try:
+        if terminal_id:
+            checked(terminal_id)
+            record = Record(profile, terminal_id)
+            if resume_id or record.path.exists():
+                record.load(resume_id)
+                if record.data["container"] != container:
+                    raise ToolError("Saved container mismatch.")
+        with open_pty(profile, container, terminal_id) as pty:
+            if record is None:
+                record = Record(profile, pty.name)
+            old = record.data
+            if "endpoint" in old and old["endpoint"] != sha256(pty.server.base.encode()).hexdigest():
+                raise ToolError("Profile endpoint changed. Check the saved terminal.")
+            policy = policy or old.get("policy", "persistent" if terminal_id else "auto")
+            if resume_id:
+                s = Session(pty, container, replay_key=old["key"])
+                if not s.replay_verified():
+                    raise ToolError("No matching replay marker. Nothing sent. Check the original "
+                                    "terminal before considering idle-only attach.")
+                return register(s, record, policy, old["host"])
+
+            s = Session(pty, container)
+            identity = record.data["record_id"]
+            if terminal_id:
+                tag = f'test "$__mcp_worker" = {container}'
+                if "key" in old:
+                    tag += f' && test "$__mcp_identity" = {identity}'
+                else:
+                    tag += f' && __mcp_identity={identity}'
+            else:
+                tag = f"__mcp_worker={container}; __mcp_identity={identity}"
+            result = s.run(f'{tag} && test -n "$BASH_VERSION" && test -t 0 && '
+                           'hostname && pwd && whoami && tty && echo "$CONDA_DEFAULT_ENV"',
+                           10000)
+            info = result["output"].splitlines()
+            if (result["exit_code"] != 0 or len(info) < 5 or "virtual-exec-node" in info[0]
+                    or "vritual-exec-node" in info[0]):
+                raise ToolError("Worker verification failed. Check target and idle Bash prompt.")
+            return dict(register(s, record, policy, info[0]), cwd=info[1], user=info[2],
+                        tty=info[3], conda_env=info[4])
+    except Exception:
+        if record:
+            record.release()
+        raise
+
+
+@tool
+def connect(container: str, profile: str | None = None, policy: Policy = "auto") -> dict[str, object]:
+    """Open a worker. On clean shutdown auto closes idle PTYs, persistent keeps, ephemeral kills."""
+    return create(container, resolve(profile), policy=policy)
+
+
+@tool
+def attach(container: str, terminal_id: str, profile: str | None = None,
+           policy: Policy | None = None) -> dict[str, object]:
+    """ONLY for known idle MCP Bash. Sends a probe. Prefer resume for saved sessions."""
+    return create(container, resolve(profile), checked(terminal_id), policy)
+
+
+@tool
+def list_saved(profile: str | None = None) -> list[dict[str, object]]:
+    """List local recovery records without connecting. Last known state may be stale."""
+    return saved(resolve(profile))
+
+
+@tool
+def resume(container: str, terminal_id: str, record_id: str,
+           profile: str | None = None, policy: Policy | None = None) -> dict[str, object]:
+    """Rejoin via a saved replay marker without sending input. Drain any replay with write_stdin."""
+    if not record_id:
+        raise ToolError("Supply record_id from list_saved.")
+    return create(container, resolve(profile), checked(terminal_id), policy, record_id)
+
+
+@tool
+def forget_saved(terminal_id: str, record_id: str, profile: str | None = None) -> dict[str, object]:
+    """Forget a stale local record only. Never closes a remote terminal."""
+    profile = resolve(profile)
+    record = Record(profile, checked(terminal_id))
+    try:
+        record.load(record_id)
+        record.forget()
+        return dict(profile=profile, terminal_id=terminal_id, status="forgotten")
+    finally:
+        record.release()
 
 
 def lookup(sid, profile):
@@ -151,8 +243,21 @@ def list_sessions(profile: str | None = None) -> list[dict[str, object]]:
         resolve(profile)
     with registry:
         return [dict(profile=s.pty.profile, session_id=k, terminal_id=s.pty.name, container=s.target,
+                     policy=s.policy, background=s.background, record_id=s.record.data["record_id"],
                      status=s.state, observing=s.observed, unread_chars=len(s.buffer)) for k, s in sessions.items()
                 if profile is None or s.pty.profile == profile]
+
+
+@tool
+def set_policy(session_id: str, policy: Policy, profile: str | None = None) -> dict[str, object]:
+    """Change the shutdown policy of an attached session without restarting it."""
+    s = lookup(session_id, profile)
+    with s.lock:
+        if s.stop.is_set():
+            raise ToolError("Session disconnected")
+        s.record.save(policy=policy)
+        s.policy = policy
+        return dict(profile=s.pty.profile, session_id=session_id, policy=policy)
 
 
 @tool
@@ -211,8 +316,8 @@ def remove(sid, terminate, profile):
             raise ToolError("Session already removed")
         if terminate and s.stop.is_set():
             raise ToolError("Cannot safely delete a disconnected terminal. Use disconnect.")
-        s.shutdown(terminate)
         del sessions[sid]
+        finish(s, terminate)
         return dict(profile=s.pty.profile, terminal_id=s.pty.name, container=s.target,
                     status="closed" if terminate else "detached")
 
