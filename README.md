@@ -1,0 +1,63 @@
+# Remote Kit
+
+让 Codex 在远程容器里复用同一个交互式 Bash，会话内保留工作目录和环境变量。Windows Terminal 可以在右侧打开只读面板，实时查看命令、输出和退出码。
+
+- [remote-use 技能](skills/remote-use/SKILL.md) 负责选择 profile、管理会话和调用工具。
+- [remote-pty MCP](mcp/remote-pty/) 通过 stdio 提供任务发现、容器连接、命令执行、交互输入和旁观工具。
+- [使用与架构说明](docs/usage.md) 介绍会话生命周期、输出限制和扩展接口。
+
+目前支持通过 Jupyter Terminal 访问 VTraining worker。自动分屏已在 Windows Terminal 验证。macOS 可以按下方步骤安装和开发，尚未实机验证。Ghostty 分屏和原生 SSH 后端仍待实现。
+
+## 本地安装
+
+需要 Git、[uv](https://docs.astral.sh/uv/)、Codex CLI 和 Python 3.12 或更高版本。uv 可以管理 Python。以下命令假定克隆目录为 `~/remote-kit`，使用默认的 Codex 技能目录。如果已有同名技能，先确认它是否已指向仓库，避免覆盖本地修改。注册前可用 `codex mcp get remote-pty` 检查同名服务。
+
+### Windows PowerShell
+
+```powershell
+Set-Location "$HOME/remote-kit"
+$root = (Get-Location).Path
+$service = Join-Path $root "mcp/remote-pty"
+uv sync --locked --project $service
+New-Item -ItemType Directory -Force -Path "$HOME/.codex/skills" | Out-Null
+New-Item -ItemType Junction -Path "$HOME/.codex/skills/remote-use" -Target "$root/skills/remote-use"
+codex mcp add remote-pty -- "$service/.venv/Scripts/python.exe" "$service/server.py"
+```
+
+### macOS
+
+```sh
+cd "$HOME/remote-kit" || exit 1
+service="$PWD/mcp/remote-pty"
+uv sync --locked --project "$service"
+mkdir -p "$HOME/.codex/skills"
+ln -s "$PWD/skills/remote-use" "$HOME/.codex/skills/"
+codex mcp add remote-pty -- "$service/.venv/bin/python" "$service/server.py"
+```
+
+### 每台机器单独配置 Jupyter
+
+仓库不包含登录信息。已有本地 profile 可以直接使用。首次使用时，在仓库根目录运行以下命令，按隐藏提示输入 Jupyter 地址和令牌。请将 `lab` 换成自己的 profile 名称。
+
+```sh
+cd mcp/remote-pty
+uv run --locked xterm.py config add lab
+codex mcp get remote-pty
+```
+
+重新启动 Codex，用 `/mcp` 查看服务。可以直接输入「用 lab 这个 profile 列出正在运行的 VTraining 容器」，也可在提示词中显式指定 `$remote-use`。
+
+配置文件在 Windows 的 `%LOCALAPPDATA%\jupyter-shell\config.json` 或 macOS 的 `~/Library/Application Support/jupyter-shell/config.json`。文件包含明文凭据，应限制本地访问。不要把配置、真实会话输出或访问令牌提交到 Git。
+
+## 开发与同步
+
+直接修改仓库源码和技能。拉取变更后，在仓库根目录运行以下命令同步依赖并离线验证。已运行的 MCP 进程需要重启才能加载新代码。
+
+```sh
+git pull --ff-only
+cd mcp/remote-pty
+uv sync --locked
+uv run --locked python -m unittest discover -v
+```
+
+测试不需要远程账号，也不会打开分屏。需要真实容器时，参考[在线测试说明](docs/usage.md#本机维护)。不要在两台机器间复制虚拟环境，每台机器通过 `uv.lock` 单独安装。

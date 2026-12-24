@@ -1,0 +1,45 @@
+# remote-pty
+
+本机 Codex 通过 stdio 启动 server.py。xterm.py 是原客户端的独立副本，复用本机 Jupyter 配置。只读旁观启动时会短暂监听本机回环端口。具有工具访问权的客户端能以当前平台账号在容器里执行任意 Shell 命令。仅供受信任的客户端使用，不要在命令里传入密钥，命令和输出可能保留在历史或终端回放中。
+
+## 使用
+
+以下命令从仓库的 `mcp/remote-pty` 目录运行。示例中的 `lab` 为本机 profile 名称，请替换成自己的值。
+
+用 `list_profiles()` 查看已保存的名称和当前默认值。其余工具接受可选的 `profile` 参数。例如先调用 `list_jobs(profile="lab")`，再调用 `list_containers(job=任务名, profile="lab")`。选择只作用于当次调用，按名称隔离管理终端，不修改本机默认值。未指定时新连接和查询使用默认配置，`list_sessions()` 展示所有当前会话，已有会话继续使用创建时的配置。传入不匹配的名称会拒绝会话操作。恢复终端时必须使用原 profile 和终端编号。
+
+1. 用 list_jobs 和 list_containers(job) 查找运行中的 worker。两个工具共用一个管理终端。
+2. connect(container) 打开独立 PTY，核对返回的 hostname、tty、cwd 和 conda_env。list_sessions 仅列本进程管理的 worker。
+3. exec_command(session_id, command) 在同一个 Bash 中执行，支持多行和 heredoc。默认等待 1 秒，最多等待 30 秒。超时返回 running，远程命令继续执行。
+4. write_stdin(session_id) 轮询。传 chars 可以向前台程序发送原始字符，回车用 CR，中断用 Ctrl+C。每次读取最多 131072 字符。more 为真时继续读取。每个会话缓存最新 262144 字符，dropped_chars 表示未读内容被覆盖的字符数。标准输出和错误共用 PTY，保留 ANSI 控制符。
+5. idle 时检查 exit_code。长服务保持前台运行，另开会话调试。空闲时的后台输出不会收集。disconnected 表示连接已丢失，先检查远程状态，避免重复执行。
+6. close 结束当前终端。disconnect 保留终端，记下 terminal_id 和容器名。正常退出 MCP 时管理终端会关闭，worker 会断开保留。远程平台可能回收空闲终端。
+7. attach(container, terminal_id) 会发送探测命令，只用于本人创建且确认停在 Bash 提示符的 MCP 终端。前台任务仍在运行或状态不明时，先用原客户端查看。多人连接约定同一时间只由一人输入。
+
+```powershell
+uv run xterm.py attach TERMINAL_ID --profile lab
+```
+
+## Windows Terminal 只读旁观
+
+在 worker 连接成功后调用 `observe(session_id, profile="lab")`，使用会话实际的 profile。工具在最近活动的 Windows Terminal 窗口右侧打开 42% 宽的面板，尝试将焦点切回左侧。多窗口时先激活目标窗口。每个会话最多一个活动观察流。重复调用可复用，`list_sessions` 返回 `observing`。技能默认对主 worker 开启，单独调用 MCP 的 connect 不会自动打开面板。
+
+在右侧按 q 或 Esc 关闭，或调用 `observe(session_id, profile="lab", enabled=false)` 停止数据流。正常结束后保留画面 30 秒。旁观结束不影响远程 PTY。只显示加入后的命令、实时输出、退出码和耗时。没有历史回放、交互控制或全屏终端重建。命令和远程回显可能包含敏感信息，屏幕共享前请留意。
+
+session.py 在解析命令边界后发布事件。observer.py 通过一次性随机票据验证本机回环连接，使用独立的有限队列。慢客户端可能丢失显示内容，面板会给出提示。viewer.py 仅接收事件，过滤终端控制字符，不加载远程配置。运行 `uv run python -m unittest test_observer` 可离线测试。未来可替换 launch_windows 以适配其他本地终端，当前未实现 macOS 或 Linux 启动器。
+
+## 本机维护
+
+在仓库的 `mcp/remote-pty` 目录运行 `uv sync --locked` 恢复环境。用 `codex mcp get remote-pty` 核对注册，`codex mcp remove remote-pty` 取消注册。重新注册可在仓库的 `mcp/remote-pty` 目录运行以下命令。
+
+```powershell
+codex mcp add remote-pty -- "$PWD\.venv\Scripts\python.exe" "$PWD\server.py"
+```
+
+`uv run smoke.py WORKER_NAME PROFILE` 使用真实的 MCP stdio 客户端和两个新 worker PTY 测试隔离、交互、中断、分页、中文、多行命令和重新连接。只对有权限的运行中 worker 执行。
+
+## 扩展
+
+- transport.py 负责 Jupyter API、WebSocket 和进入 VTraining worker。首次进入等待以 # 或 $ 结束的提示符。
+- session.py 定义 PTY 协议和 Bash 命令边界。依赖 Bash、base64 和可用的 PROMPT_COMMAND。保留 __mcp_* 变量及函数名。命令上限 64 KiB。输入输出是文本流，没有全屏终端画面重建。
+- server.py 提供工具、会话注册和生命周期。添加 SSH 时实现 PTY 的 send、read、ping、detach、terminate 和 name，新增 SSH 连接入口并复用 Session。SSH 需独立处理主机密钥校验、认证与目标验证。普通 SSH 断开后不保证 Shell 留存，可用 tmux 实现重连。VTraining 任务查询仅适用于该平台。

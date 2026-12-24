@@ -1,0 +1,29 @@
+"""Offline stdio contract checks. Never call a remote service."""
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+
+class MCPContract(unittest.IsolatedAsyncioTestCase):
+    async def test_stdio(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env = dict.fromkeys(("LOCALAPPDATA", "HOME", "XDG_CONFIG_HOME", "USERPROFILE"), temp)
+            env.update(JUPYTER_URL="", JUPYTER_TOKEN="", PYTHONUTF8="1")
+            params = StdioServerParameters(command=sys.executable,
+                args=[str(Path(__file__).resolve().with_name("server.py"))], env=env)
+            async with stdio_client(params) as streams, ClientSession(*streams) as client:
+                await client.initialize()
+                tools = {t.name: t.inputSchema for t in (await client.list_tools()).tools}
+                required = {"list_jobs", "list_containers", "connect", "attach",
+                            "list_sessions", "exec_command", "write_stdin",
+                            "disconnect", "close", "observe"}
+                for name in required:
+                    self.assertIn("profile", tools[name]["properties"])
+                profiles = await client.call_tool("list_profiles", {})
+                self.assertEqual(profiles.structuredContent, {"profiles": [], "default": None})
+                missing = await client.call_tool("list_sessions", {"profile": "missing"})
+                self.assertTrue(missing.isError)
