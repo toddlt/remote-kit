@@ -72,9 +72,21 @@ class LocalPTY:
 def bootstrap():
     """OpenSSH sends this exec request only after successful authentication."""
     nonce = secrets.token_hex(16)
-    hook = 'unset PROMPT_COMMAND; printf "\\n@RK_READY_%s@\\n" ' + nonce
-    start = 'printf "\\n@RK_LOGIN_%s@\\n" ' + nonce
-    command = start + ' && exec env ' + shlex.quote("PROMPT_COMMAND=" + hook) + ' bash -il'
+    # Install the signal after profile loading. Login scripts often replace
+    # PROMPT_COMMAND. Keep stdin on the SSH PTY throughout initialization.
+    init = (
+        'if [[ -r /etc/profile ]]; then . /etc/profile; fi; '
+        'for __rk_file in ~/.bash_profile ~/.bash_login ~/.profile; do '
+        'if [[ -r $__rk_file ]]; then . "$__rk_file"; break; fi; done; '
+        'unset __rk_file PROMPT_COMMAND; '
+        'builtin printf "\\n@RK_READY_%s@\\n" ' + nonce
+    )
+    shell = 'exec bash --rcfile <(printf "%s\\n" ' + shlex.quote(init) + ') -i'
+    command = (
+        'if test -t 0 && test -t 1; then printf "\\n@RK_LOGIN_%s@\\n" ' + nonce +
+        '; else printf "\\n@RK_NOTTY_%s@\\n" ' + nonce + '; exit 1; fi; '
+        'exec bash --noprofile --norc -c ' + shlex.quote(shell)
+    )
     return command, "@RK_READY_" + nonce + "@"
 
 
@@ -92,15 +104,19 @@ def spawn(dest, command=None):
     return LocalPTY(PtyProcess.spawn(args, env=env, dimensions=(40, 160)))
 
 
-def human(pty, read, cancelled, display, marker=None, authenticated=None):
+def human(pty, read, cancelled, display, marker=None, authenticated=None, stalled=None):
     """Require a fresh shell marker or an explicit local handoff. Never guess from prompts."""
     deadline = time.monotonic() + 600
     pending = ""
     login = marker.replace("@RK_READY_", "@RK_LOGIN_") if marker else None
+    notty = marker.replace("@RK_READY_", "@RK_NOTTY_") if marker else None
     hint_at = None
     while not cancelled() and time.monotonic() < deadline:
         if hint_at and time.monotonic() >= hint_at:
-            display("\n  SSH connected. If the final Bash prompt is idle, press Ctrl+] to hand over.\n")
+            reason = "Interactive TTY allocated. Bash initialization has not finished or its signal was lost."
+            if stalled:
+                stalled(reason)
+            display(f"\n  {reason}\n  Still listening for Bash. No input needed on a blank pane.\n")
             hint_at = None
         for _ in range(128):
             try:
@@ -111,10 +127,20 @@ def human(pty, read, cancelled, display, marker=None, authenticated=None):
                 return False
             text = pending + block
             if marker:
+                if notty and notty in text:
+                    reason = "Remote command has no interactive TTY. Use manual mode on the next connection."
+                    if stalled:
+                        stalled(reason)
+                    display(f"\n  {reason}\n  Cancel with Ctrl+\\.\n")
+                    # No safe interactive channel. Accept cancellation only.
+                    while not cancelled() and time.monotonic() < deadline:
+                        if read() in ("", "\x1c"):
+                            break
+                    return False
                 if login and login in text:
                     text = text.replace(login, "")
                     login = None
-                    hint_at = time.monotonic() + 6
+                    hint_at = time.monotonic() + 12
                     if authenticated:
                         authenticated()
                 before, matched, _ = text.partition(marker)
@@ -124,7 +150,7 @@ def human(pty, read, cancelled, display, marker=None, authenticated=None):
                 # Never withhold a complete authentication prompt.
                 pos = text.rfind("@")
                 pending = text[pos:] if pos >= 0 and (marker.startswith(text[pos:]) or
-                          (login and login.startswith(text[pos:]))) else ""
+                          (login and login.startswith(text[pos:])) or notty.startswith(text[pos:])) else ""
                 if pending:
                     text = text[:pos]
             display(clean(text))
@@ -151,7 +177,7 @@ def verify(session, dest):
                          'hostname && whoami && pwd && tty)', 10000)
     if result["exit_code"] is None:
         if session.begin:
-            raise ProbeError("Bash probe did not start. Check the prompt and clear any pending input.")
+            raise ProbeError("No Bash probe start marker received. Do not retry on a blank pane.")
         raise ProbeError("Bash probe started but did not finish. Check Bash hooks or stalled commands.")
     if result["exit_code"] != 0:
         raise ProbeError({41: "Bash is required.", 42: "No interactive TTY.",
@@ -300,7 +326,8 @@ def run(sid, name, policy, handoff_mode):
         state("waiting_auth")
         keys = Frames(sys.stdin.buffer)
         while human(pty, keys.read_key, cancel.exists, display, marker,
-                    lambda: state("authenticated")):
+                    lambda: state("authenticated"),
+                    lambda reason: state("handoff_required", reason=reason)):
             marker = None  # After a failed check, only a human may retry.
             state("verifying")
             send_frame(sys.stdout.buffer, {"verifying": True,
@@ -312,8 +339,8 @@ def run(sid, name, policy, handoff_mode):
                 pty.return_to_human(session)
                 state("handoff_paused", reason=str(exc))
                 send_frame(sys.stdout.buffer, {"retry": True, "display":
-                    f"\n  HANDOFF PAUSED  /  {exc}\n  SSH still connected. HUMAN CONTROL.\n"
-                    "  At the final shell, start bash if needed. Press Ctrl+] to retry.\n"})
+                    f"\n  HANDOFF PAUSED  /  {exc}\n  SSH process running. HUMAN CONTROL.\n"
+                    "  Retry with Ctrl+] only after resolving the issue at an idle Bash prompt.\n"})
                 continue
             break
         else:

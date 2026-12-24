@@ -69,7 +69,7 @@ class MCPContract(unittest.IsolatedAsyncioTestCase):
                             "list_saved", "resume", "forget_saved"}
                 for name in required:
                     self.assertIn("profile", tools[name]["properties"])
-                self.assertEqual(set(tools["ssh_connect"]["properties"]), {"target", "policy", "handoff"})
+                self.assertEqual(set(tools["ssh_connect"]["properties"]), {"target", "policy", "handoff", "wait_ms"})
                 self.assertTrue({"ssh_list", "ssh_status", "ssh_resume"} <= tools.keys())
                 denied = await client.call_tool("ssh_connect", {"target": "-invalid"})
                 self.assertTrue(denied.isError)

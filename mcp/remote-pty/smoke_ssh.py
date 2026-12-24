@@ -12,7 +12,7 @@ import asyncssh
 from winpty import PtyProcess
 
 from session import Session
-from ssh_host import bootstrap, human, spawn, verify
+from ssh_host import LocalPTY, bootstrap, human, spawn, verify
 from ssh_link import SSHClients, Target, alive, path_for, read_state
 import ssh_link
 
@@ -30,25 +30,43 @@ class Fixture(asyncssh.SSHServer):
         return responses == answers
 
 
+BASH = r"C:\Program Files\Git\bin\bash.exe"
+
+
 async def fixture_shell(process):
-    # Deterministic PTY responses only. Never execute incoming text.
-    if process.command:
-        nonce = re.search(r"[a-f0-9]{32}", process.command)[0]
-        process.stdout.write(f"@RK_LOGIN_{nonce}@\r\n@RK_READY_{nonce}@\r\n")
-    process.stdout.write("fixture-ready$ ")
-    while not process.stdin.at_eof():
-        line = await process.stdin.readuntil("\r")
-        marker = re.search(r"@RK_B%s@' ([a-f0-9]{24})", line)
-        if marker:
-            key = marker[1]
-            output = "fixture\nlocal\n/tmp\n/dev/pts/0\n" if "hostname" in line else "hello\n"
-            process.stdout.write(f"@RK_B{key}@{output}@RK_E{key}:0@".replace("\n", "\r\n"))
-    process.exit(0)
+    # Only run a locally constructed fixture command. Match the complete SSH
+    # exec request and restrict all input to this isolated test client.
+    nonce = re.search(r"[a-f0-9]{32}", process.command or "")
+    assert nonce and process.get_terminal_type()
+    with patch("ssh_host.secrets.token_hex", return_value=nonce[0]):
+        expected, _ = bootstrap()
+    assert process.command == expected, "OpenSSH altered the bootstrap command"
+    command = expected.replace("/etc/profile", "/dev/null").replace(
+        "~/.bash_profile ~/.bash_login ~/.profile", "/dev/null").replace(
+        "unset __rk_file", "PROMPT_COMMAND=:; unset __rk_file")
+    shell = LocalPTY(PtyProcess.spawn(
+        [BASH, "--noprofile", "--norc", "-c", command], dimensions=(40, 160)))
+
+    async def output():
+        while True:
+            block = await asyncio.to_thread(shell.buffer.get)
+            if block is None:
+                return
+            process.stdout.write(block)
+
+    task = asyncio.create_task(output())
+    try:
+        while data := await process.stdin.read(4096):
+            shell.send(data)
+    finally:
+        shell.terminate()
+        task.cancel()
+        process.exit(0)
 
 
 def exercise(config):
     original = PtyProcess.spawn
-    dest = Target("local-test", "fixture", "local")
+    dest = Target("local-test")
 
     def isolated(argv, **kwargs):
         return original([argv[0], "-F", str(config), *argv[1:]], **kwargs)
@@ -78,10 +96,10 @@ def exercise(config):
         assert confirmed == [True]
         assert all(answer not in "".join(seen) for answer in answers)
         s = Session(pty, "local-test")
-        assert verify(s, dest)["hostname"] == "fixture"
+        assert verify(s, dest)["tty"]
         result = s.run("echo hello", 3000)
         assert result["output"].strip() == "hello" and result["exit_code"] == 0
-        print("PASS")
+        print("PASS: OpenSSH -> interactive Bash -> verification -> command")
     finally:
         pty.terminate()
 
@@ -98,13 +116,7 @@ original = PtyProcess.spawn
 def local(argv, **kw):
     return original([argv[0], "-F", {str(config)!r}, *argv[1:]], **kw)
 PtyProcess.spawn = local
-ssh_host.target = lambda name: Target("local-test", "fixture", "local")
-verify = ssh_host.verify
-def fail_once(session, dest):
-    verify(session, dest)
-    ssh_host.verify = verify
-    raise ssh_host.ProbeError("Local test: retry verification")
-ssh_host.verify = fail_once
+ssh_host.target = lambda name: Target("local-test")
 ssh_host.run(*sys.argv[1:])
 """, encoding="utf-8")
     # Never forward user keystrokes to the test endpoint.
@@ -117,8 +129,8 @@ import ssh_pane
 Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
 ssh_pane.__file__ = __file__
 poll = ssh_pane.Frames.poll
-steps = iter(zip(("First prompt:", "Second prompt:", "HANDOFF PAUSED"),
-                 [{answers[0]!r} + chr(13), {answers[1]!r} + chr(13), chr(29)]))
+steps = iter(zip(("First prompt:", "Second prompt:"),
+                 [{answers[0]!r} + chr(13), {answers[1]!r} + chr(13)]))
 step = next(steps)
 seen = ""
 def capture(self):
@@ -134,8 +146,6 @@ def fixture_input():
         global step
         time.sleep(.04)
         if step and step[0] in seen:
-            if step[0] == "HANDOFF PAUSED":
-                time.sleep(1)
             value = step[1]
             step = next(steps, None)
             return value
@@ -164,9 +174,8 @@ ssh_pane.main(*sys.argv[1:])
             assert result["output"].strip() == "hello" and result["exit_code"] == 0
 
         host_pid = read_state(sid)["pid"]
-        wait_for(lambda: clients.call(sid, "status").get("reason") == "Local test: retry verification", 20)
         wait_for(lambda: clients.call(sid, "status")["status"] == "idle", 20)
-        print("PASS: handoff retried on the original SSH connection", flush=True)
+        print("PASS: automatic handoff without a hotkey", flush=True)
         pane_pid = int((root / "ssh_pane.pid").read_text())
         assert pane_pid != host_pid and alive(pane_pid)
         check_command()

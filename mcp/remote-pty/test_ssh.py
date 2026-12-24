@@ -85,13 +85,48 @@ class SSHTests(unittest.TestCase):
         self.assertTrue(human(pty, read, lambda: False, Mock(), ready, confirmed))
         pty.send.assert_not_called()
 
+    def test_late_ready_after_stall(self):
+        _, ready = bootstrap()
+        pty = Mock(buffer=Queue())
+        pty.buffer.put(ready.replace("READY", "LOGIN"))
+        stalled = Mock(side_effect=lambda reason: pty.buffer.put(ready))
+        with patch("ssh_host.time.monotonic", side_effect=[0, 0, 0, 13, 13]):
+            self.assertTrue(human(pty, lambda: None, lambda: False, Mock(), ready, Mock(), stalled))
+        stalled.assert_called_once()
+        pty.send.assert_not_called()
+
+    def test_no_tty_blocks_handoff(self):
+        _, ready = bootstrap()
+        pty = Mock(buffer=Queue())
+        error = ready.replace("READY", "NOTTY")
+        pty.buffer.put(error[:7])
+        pty.buffer.put(error[7:] + ready)
+        stalled = Mock()
+        keys = iter(["\x1d", "\x1c"])
+        self.assertFalse(human(pty, lambda: next(keys), lambda: False, Mock(), ready, Mock(), stalled))
+        self.assertIn("TTY", stalled.call_args.args[0])
+        pty.send.assert_not_called()
+
+    def test_connect_waits_for_result_or_stops_on_problem(self):
+        import server
+        for final in ("idle", "handoff_required", "handoff_paused"):
+            with patch.object(server, "ssh") as ssh, patch("server.time.sleep"):
+                ssh.open.return_value = dict(status="waiting_auth", session_id=self.sid)
+                ssh.call.side_effect = [dict(status="authenticated"), dict(status=final)]
+                self.assertEqual(server.ssh_connect("dev")["status"], final)
+                self.assertEqual(ssh.call.call_count, 2)
+                self.assertEqual(server.ssh_connect("dev", wait_ms=0)["status"], "waiting_auth")
+                self.assertEqual(ssh.call.call_count, 2)
+
     @unittest.skipUnless(sys.platform == "win32" and Path(
         r"C:\Program Files\Git\bin\bash.exe").is_file(), "Requires Windows Git Bash")
     def test_real_bash_auto(self):
         from winpty import PtyProcess
         command, marker = bootstrap()
         # Skip machine-specific startup files in this local test.
-        command = command.replace("bash -il", "bash --noprofile --norc -il")
+        command = command.replace("/etc/profile", "/dev/null").replace(
+            "~/.bash_profile ~/.bash_login ~/.profile", "/dev/null").replace(
+            "unset __rk_file", "PROMPT_COMMAND=:; unset __rk_file")
         pty = LocalPTY(PtyProcess.spawn(
             [r"C:\Program Files\Git\bin\bash.exe", "--noprofile", "--norc", "-c", command],
             dimensions=(40, 160)))

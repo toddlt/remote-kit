@@ -6,7 +6,7 @@
 
 1. 在仓库的 `mcp/remote-pty` 下运行 `uv sync --locked` 并重启 Codex。已有 OpenSSH 别名可以直接使用，端口、IdentityFile 和 ProxyJump 交由 `~/.ssh/config` 管理。
 2. 对 Agent 说「用 SSH 连接 dev，登录后检查磁盘空间」。右侧 Windows Terminal 面板启动无窗口的 SSH 宿主。确认目标正确，按命令行提示完成登录。只在右侧输入密码和 OTP。
-3. 默认自动交接，无需额外按键。登录成功并收到 Bash 的首次就绪标记后，面板显示 `Checking remote Bash and target...`，验证通过即转入只读。若终端已有空闲 Bash 提示符却长时间没有交接，可以按 Ctrl+] 手动触发。不要在密码提示、菜单或程序运行期间交接。探测前会发送 Ctrl+E、Ctrl+U 清除 Bash Readline 中未提交的字符。
+3. 默认自动交接，无需额外按键。登录成功并收到 Bash 的首次就绪标记后，面板显示 `Checking remote Bash and target...`，验证通过即转入只读。面板空白时无需按键。不要在密码提示、菜单或程序运行期间交接。探测前会发送 Ctrl+E、Ctrl+U 清除 Bash Readline 中未提交的字符。
 4. 面板切换至只读后，Agent 核对主机、用户、工作目录和 TTY，再继续原任务。登录仅建立连接，不扩大操作授权。交接后若需要新的凭据，停止自动操作，不要通过聊天或 MCP 输入秘密。
 5. 看到 **READ ONLY** 后，按 `q`、`Esc` 或直接关闭该面板都只会停止旁观。面板在前台命令结束并空闲 30 秒后自动收起。正在执行的前台命令即使没有输出也不会触发空闲计时。可以对 Agent 说「重新打开刚才的 SSH 旁观」，无需再次登录。
 6. 要保留连接，请说「保留这个 SSH 等下次接回」。要结束连接，请明确说「关闭这个 SSH 会话」。关闭整个 Codex 窗口还会触发 MCP 的退出策略，和只关闭旁观面板是两件事。
@@ -15,9 +15,10 @@
 
 ### 没有完成交接时
 
-- 看到 `Checking remote Bash and target...` 表示交接键已被识别。它不能证明已经进入最终目标的 Shell。OTP 提示由 OpenSSH 与服务端的认证流程决定。仅凭 VS Code 有连接，无法确认本次 SSH 是否复用连接或免于二次认证。
-- `waiting_auth` 表示登录尚未确认，`authenticated` 表示远端已经开始执行启动命令，`verifying` 表示正在探测，`handoff_paused` 表示已尝试交接但探测没通过。旧版本把交接失败也记为 waiting_auth。SSH 使用可打印标记并在命令返回后直接报告退出码，保留提示符钩子处理 Ctrl+C。Jupyter 的控制字符协议保持不变。
-- 如果出现 `HANDOFF PAUSED`，且 SSH 进程仍在运行，面板恢复人工控制，MCP 仅返回固定的检查原因。先确认终端在接收什么输入。如果已在最终主机的空闲 Shell 但使用 Zsh 等其他 Shell，可手动运行 `bash` 后再按 Ctrl+]。不要在登录提示或菜单中发送 Shell 命令。主机或用户不符时先核实目标。
+- 看到 `Checking remote Bash and target...` 表示已进入验证阶段。它不能证明已经进入最终目标的 Shell。OTP 提示由 OpenSSH 与服务端的认证流程决定。仅凭 VS Code 有连接，无法确认本次 SSH 是否复用连接或免于二次认证。
+- `waiting_auth` 表示登录尚未确认，`authenticated` 表示远端启动命令已运行且输入输出都有 TTY，`verifying` 表示正在验证。只有验证通过并返回 `idle` 才能执行新命令。
+- `handoff_required` 会同步给 Agent 和面板。远端启动命令没有交互 TTY 时工具禁止交接，后续连接可选 manual。已有 TTY 但 12 秒未收到就绪标记时仍监听迟到的信号，收到后自动继续。
+- `handoff_paused` 表示验证未通过。Agent 停止轮询并报告固定原因。未收到探测标记无法判断 Bash 是否执行过命令。不要向空白面板反复发送按键。若已在最终主机的空闲 Bash 中解决问题，可按 Ctrl+] 手动重试。主机或用户不符时先核实目标。
 - 出现 `Bash verified` 后，旁观面板初始化失败不会主动终止已验证的连接。让 Agent 用 `ssh_status` 查看状态，再按需调用 `observe`。如果 SSH 进程本身已退出，无法在原进程重试。
 
 ## 可选的本机连接配置
@@ -38,9 +39,9 @@ expected_user = "developer"
 
 ### 自动与手动模式
 
-自动模式通过 OpenSSH 的远程命令启动登录式交互 Bash。服务端认证完成后才会执行启动命令。启动时先输出本次连接专属的登录标记，再通过 Bash 的首次 PROMPT_COMMAND 输出独立的就绪标记并移除临时钩子。只有收到匹配的就绪标记或用户明确手动交接后，才会发送验证指令。不会把密码、OTP 提示、欢迎语或普通的 $ 和 # 识别为就绪。登录式 Bash 可能与平时的默认 Shell 初始化环境不同。
+自动模式使用 OpenSSH 的远程命令核对交互 TTY，再启动交互 Bash。通过 Bash 进程替换提供临时 --rcfile，按顺序加载 /etc/profile 和首个可读的 ~/.bash_profile、~/.bash_login、~/.profile。随后清除 PROMPT_COMMAND 并直接输出本次连接的随机就绪标记，避免启动脚本重设提示符钩子导致交接失效。该方式依赖 Bash 进程替换，未设置 login_shell 标志，依赖该标志的初始化逻辑可能与普通登录不同。只有收到匹配的标记或用户明确手动交接，工具才发送验证命令。密码提示、欢迎语和普通提示符均不会触发探测。
 
-如果远端启动脚本覆盖了提示符钩子，可以在确认 Bash 空闲后按 Ctrl+]。对于堡垒机菜单、已有 OpenSSH RemoteCommand、禁用远程命令或需要手动选择 Shell 的目标，使用 `ssh_connect(target="dev", handoff="manual")` 或在连接配置中设置 `handoff = "manual"`。手动模式不追加远程启动命令。交接策略与控制退出行为的 policy 独立。
+对于堡垒机菜单、已有 OpenSSH RemoteCommand、禁用远程命令或需要手动选择 Shell 的目标，使用 `ssh_connect(target="dev", handoff="manual")` 或在连接配置中设置 `handoff = "manual"`。手动模式不追加远程启动命令。交接策略与控制退出行为的 policy 独立。
 
 ## 设计决策
 
@@ -64,8 +65,8 @@ Codex ── MCP ── 命名管道 ──→ 后台 SSH Host ── ConPTY ─
 
 | 工具 | 行为 |
 | --- | --- |
-| `ssh_connect(target="dev", policy="auto")` | 启动宿主，返回 session_id、目标和状态。不会替用户登录 |
-| `ssh_status(session_id, wait_ms=5000)` | 在 waiting_auth、authenticated 或 verifying 时最多等指定时间，单次上限 30 秒。交接后返回当前任务状态和交接时记录的主机、用户、目录、TTY |
+| `ssh_connect(target="dev", policy="auto")` | 启动后默认最多等 30 秒，就绪或异常提前返回。wait_ms=0 立即返回 |
+| `ssh_status(session_id, wait_ms=30000)` | 在 waiting_auth、authenticated 或 verifying 时最多等指定时间，单次上限 30 秒。交接后返回当前任务状态和交接时记录的主机、用户、目录、TTY |
 | `ssh_list()` | 查看本机宿主，attached_here 表示当前 MCP 持有连接。ready 表示已完成认证交接，仍需查实际任务状态 |
 | `ssh_resume(session_id)` | 接回已经分离的宿主，沿用同一个 SSH session_id。若另一进程仍持有连接，拒绝接管 |
 
@@ -86,6 +87,6 @@ uv run --locked --with asyncssh python smoke_ssh.py
 uv run --locked --with asyncssh python smoke_ssh.py --panes
 ```
 
-单元测试覆盖目标校验、交接前拒绝写入、命名管道互斥、策略和跨 MCP 进程恢复。回环测试使用临时主机密钥、独立的 OpenSSH 配置和两次随机生成的不回显提示，服务端只模拟 Bash 帧响应，不执行输入。测试不会登录真实主机，不会修改用户的 known_hosts。可选的 `--panes` 使用本机测试专用输入，依次验证面板自动收起、后台执行、分离恢复、重新旁观和手动停止，不需要输入凭据。
+单元测试覆盖目标校验、交接前拒绝写入、命名管道互斥、策略和跨 MCP 进程恢复。回环测试使用临时主机密钥、独立的 OpenSSH 配置和两次随机生成的不回显提示，服务端校验启动命令后连接本机 Git Bash，在隔离启动配置下实际执行验证和测试命令。需要安装 Git for Windows。测试不会登录真实主机，不会修改用户的 known_hosts。可选的 `--panes` 使用本机测试专用输入，依次验证面板自动收起、后台执行、分离恢复、重新旁观和手动停止，不需要输入凭据。
 
 接入实际环境时，还需手动核验 Windows Terminal 焦点、Ctrl+]、企业认证和实际 Bash 提示符。可先测试 hostname、pwd 和一条无副作用的命令，再测试 disconnect 和 ssh_resume。ConPTY 可能改变换行与控制序列，首版不适合二进制文件传输或全屏程序。

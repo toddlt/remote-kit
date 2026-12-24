@@ -66,24 +66,32 @@ def tool(fn):
 
 
 @tool
-def ssh_connect(target: str, policy: Policy = "auto", handoff: Handoff | None = None) -> dict[str, object]:
+def ssh_connect(target: str, policy: Policy = "auto", handoff: Handoff | None = None,
+                wait_ms: int = 30000) -> dict[str, object]:
     """Start OpenSSH. User handles any login prompts in the pane. Automatic Bash handoff by default.
-    Use manual for menu gateways or existing RemoteCommand. Poll ssh_status until verified idle.
+    Use manual for menu gateways or existing RemoteCommand. Waits up to 30s for verified idle or a problem. Use wait_ms=0 to return immediately.
     """
-    return ssh.open(name=target, policy=policy, handoff=handoff)
+    result = ssh.open(name=target, policy=policy, handoff=handoff)
+    if wait_ms > 0 and result["status"] in STARTING:
+        return ssh_status(result["session_id"], wait_ms)
+    return result
+
+
+STARTING = ("waiting_auth", "authenticated", "verifying")
 
 
 @tool
 def ssh_status(session_id: str, wait_ms: int = 0) -> dict[str, object]:
     """waiting_auth: login not confirmed. authenticated: SSH connected, awaiting Bash.
-    handoff_paused: shell verification failed; MCP cannot yet issue commands.
-    Keep the connection, explain reason, wait for manual retry. Only use SSH after verified idle.
+    Use wait_ms=30000 while starting. Only issue commands after verified idle.
+    handoff_required or handoff_paused: stop polling, report reason once.
+    Never request login output, repeated hotkeys or automatic reconnection.
     """
     deadline = time.monotonic() + min(30000, max(0, wait_ms)) / 1000
     while True:
         result = ssh.call(session_id, "status")
         left = deadline - time.monotonic()
-        if result["status"] not in ("waiting_auth", "authenticated", "verifying") or left <= 0:
+        if result["status"] not in STARTING or left <= 0:
             return result
         time.sleep(min(left, 0.25))
 
