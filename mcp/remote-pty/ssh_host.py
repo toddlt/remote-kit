@@ -231,21 +231,40 @@ class ProbeError(RuntimeError):
     """Static messages only. Never include login or shell output."""
 
 
-def verify(session, dest):
-    # No user-controlled values in the probe. Session discards pre-marker output.
-    # Ctrl+E, Ctrl+U: discard any unfinished Readline input without submitting it.
-    session.pty.send("\x05\x15")
-    result = session.run('(test -n "$BASH_VERSION" || exit 41; test -t 0 || exit 42; '
-                         'command -v base64 >/dev/null || exit 43; '
-                         'hostname && whoami && pwd && tty)', 10000)
-    if result["exit_code"] is None:
-        if session.begin:
-            raise ProbeError("No Bash probe start marker received. Do not retry on a blank pane.")
-        raise ProbeError("Bash probe started but did not finish. Check Bash hooks or stalled commands.")
+def check(session, expression, stage):
+    result = session.ssh_check(expression)
     if result["exit_code"] != 0:
-        raise ProbeError({41: "Bash is required.", 42: "No interactive TTY.",
-                          43: "Missing base64."}.get(result["exit_code"],
-                                                    "Host, user, directory or TTY check failed."))
+        if result["status"] == "disconnected":
+            detail = "SSH stream closed"
+        elif not session.begin:
+            detail = "incomplete reply"
+        elif session.saw_echo:
+            detail = "input echoed without a complete result"
+        elif session.saw_reply:
+            detail = "terminal responded without a recognizable result"
+        else:
+            detail = "no terminal response"
+        raise ProbeError(f"{stage}: {detail}.")
+    return clean(result["output"]).strip()
+
+
+def verify(session, dest, *, manual=False):
+    if manual:
+        session.pty.send("\x05\x15")
+    if check(session, "OK", "Terminal round trip") != "OK":
+        raise ProbeError("Unexpected terminal response.")
+    if check(session, "$BASH_VERSION", "Bash check") == "":
+        raise ProbeError("Bash is required.")
+    if check(session, "$(test -t 0 && tty)", "TTY check") == "":
+        raise ProbeError("No interactive TTY.")
+    if not check(session, "$(command -v base64)", "Dependency check"):
+        raise ProbeError("Missing base64.")
+    # Verify the same command path used by MCP before publishing the session.
+    result = session.run("test -t 1 && hostname && whoami && pwd && tty", 7000)
+    if result["exit_code"] is None:
+        raise ProbeError("Bash and TTY confirmed. Command protocol did not complete.")
+    if result["exit_code"] != 0:
+        raise ProbeError("Host, user, directory or TTY check failed.")
     # Some PTYs emit CR CR LF, and shell hooks can add blank lines.
     fields = [line for line in clean(result["output"]).splitlines() if line.strip()]
     if len(fields) != 4:
@@ -392,6 +411,7 @@ def run(sid, name, policy, handoff_mode):
         while human(pty, keys.read_key, cancel.exists, display, marker,
                     lambda: state("authenticated"),
                     lambda reason: state("handoff_required", reason=reason), gate):
+            manual = not (gate or marker)
             gate = None
             marker = None  # After a failed check, only a human may retry.
             state("verifying")
@@ -399,7 +419,7 @@ def run(sid, name, policy, handoff_mode):
                        "display": "\n  Checking remote Bash and target...\n"})
             session = Session(pty, name)
             try:
-                info = verify(session, dest)
+                info = verify(session, dest, manual=manual)
             except ProbeError as exc:
                 pty.return_to_human(session)
                 state("handoff_paused", reason=str(exc))

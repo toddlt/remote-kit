@@ -38,16 +38,24 @@ BASH = r"C:\Program Files\Git\bin\bash.exe"
 USER = subprocess.check_output([BASH, "--noprofile", "--norc", "-c", "whoami"], text=True).strip()
 
 
-async def fixture_shell(process, shell_only=False):
+async def fixture_shell(process, shell_only=False, case=0):
     # Only run a locally constructed fixture command. Match the complete SSH
     # exec request and restrict all input to this isolated test client.
     assert process.get_terminal_type()
     if process.command is None:
         # A shell-only gateway allocates a PTY only for SSH shell requests.
+        width = (160, 80, 100, 120)[case % 4]
+        prompt = f"(env_py312_gpu_build) {USER}@compute-worker-node-001:~# "
+        if case % 4 == 2:
+            prompt = r"\[\e[32m\]" + prompt + r"\[\e[0m\]"
+        if case % 4 == 3:
+            prompt = f"[{USER}@worker dir]$ "
+        if case:
+            process.stdout.write("Welcome to test Linux\r\n" + "login banner\r\n" * 24)
+            await asyncio.sleep(.06)
         shell = LocalPTY(PtyProcess.spawn(
-            [BASH, "--noprofile", "--norc", "-i"], dimensions=(40, 160),
-            env=dict(os.environ, PS1=f"(test_env) {USER}@fixture:~# " if USER == "root"
-                     else f"(test_env) {USER}@fixture:~$ ", INPUTRC="/dev/null")))
+            [BASH, "--noprofile", "--norc", "-i"], dimensions=(40, width),
+            env=dict(os.environ, PS1=prompt, INPUTRC="/dev/null")))
     else:
         nonce = re.search(r"[a-f0-9]{32}", process.command or "")
         assert nonce and process.get_terminal_type()
@@ -74,19 +82,29 @@ async def fixture_shell(process, shell_only=False):
             block = await asyncio.to_thread(shell.buffer.get)
             if block is None:
                 return
-            process.stdout.write(block)
+            size = (4096, 37, 11, 71, 19)[case % 5]
+            for offset in range(0, len(block), size):
+                process.stdout.write(block[offset:offset+size])
+                if case:
+                    await asyncio.sleep(.001)
 
     task = asyncio.create_task(output())
     try:
         while data := await process.stdin.read(4096):
-            shell.send(data)
+            if case:
+                assert "\x05" not in data and "\x15" not in data
+                for offset in range(0, len(data), 47):
+                    shell.send(data[offset:offset+47])
+                    await asyncio.sleep(.002)
+            else:
+                shell.send(data)
     finally:
         shell.terminate()
         task.cancel()
         process.exit(0)
 
 
-def exercise(config, gateway=False, expect_failure=False):
+def exercise(config, gateway=False, expect_failure=False, case=0):
     original = PtyProcess.spawn
     dest = Target("local-test")
     gate = ShellGate(dest) if gateway else None
@@ -130,6 +148,20 @@ def exercise(config, gateway=False, expect_failure=False):
         assert info["tty"] and info["user"] == USER
         result = s.run("echo hello", 3000)
         assert result["output"].strip() == "hello" and result["exit_code"] == 0
+        if case:
+            cases = [("export RK_TEST_VAR=kept", "", 0),
+                     ('echo "$RK_TEST_VAR"', "kept", 0), ("false", "", 1),
+                     ("echo first\necho second", "first\nsecond", 0),
+                     ("printf 'without-newline'", "without-newline", 0),
+                     ("printf '%s\\n' user@host", "user@host", 0)]
+            for command, expected, code in cases:
+                result = s.run(command, 6000)
+                from viewer import clean
+                value = "\n".join(filter(None, clean(result["output"]).strip().splitlines()))
+                assert result["exit_code"] == code and value == expected, (
+                    case, command, result["status"], result["exit_code"], len(value), bool(s.begin))
+            print(f"PASS case {case}: verified + 7 commands", flush=True)
+            return
         print("shell" if gate else "exec", "PASS: OpenSSH -> interactive Bash -> verification -> command")
     finally:
         pty.terminate()
@@ -236,8 +268,9 @@ ssh_pane.main(*sys.argv[1:])
 async def main():
     key = asyncssh.generate_private_key("ssh-ed25519")
     shell_only = False
+    case = 0
     async def serve(process):
-        await fixture_shell(process, shell_only)
+        await fixture_shell(process, shell_only, case)
 
     async with asyncssh.listen("127.0.0.1", 0, server_factory=Fixture, server_host_keys=[key],
                                process_factory=serve, line_editor=False) as server:
@@ -253,6 +286,11 @@ async def main():
             shell_only = True
             await asyncio.to_thread(exercise, config, False, True)
             await asyncio.to_thread(exercise, config, True)
+            if "--loop" in sys.argv:
+                for case in range(1, int(sys.argv[sys.argv.index("--loop") + 1]) + 1):
+                    print(f"Starting case {case}", flush=True)
+                    await asyncio.to_thread(exercise, config, True, False, case)
+                case = 0
             if "--panes" in sys.argv:
                 await asyncio.to_thread(pane_test, config)
 

@@ -6,12 +6,18 @@
 
 1. 在仓库的 `mcp/remote-pty` 下运行 `uv sync --locked` 并重启 Codex。已有 OpenSSH 别名可以直接使用，端口、IdentityFile 和 ProxyJump 交由 `~/.ssh/config` 管理。
 2. 对 Agent 说「用 SSH 连接 dev，登录后检查磁盘空间」。右侧 Windows Terminal 面板启动无窗口的 SSH 宿主。确认目标正确，按命令行提示完成登录。只在右侧输入密码和 OTP。
-3. 默认自动交接，无需额外按键。登录成功并识别到空闲 Shell 提示符后，面板显示 `Checking remote Bash and target...`，验证通过即转入只读。面板空白时无需按键。不要在密码提示、菜单或程序运行期间交接。探测前会发送 Ctrl+E、Ctrl+U 清除 Bash Readline 中未提交的字符。
+3. 默认自动交接，无需额外按键。登录成功并识别到空闲 Shell 提示符后，面板显示 `Checking remote Bash and target...`，验证通过即转入只读。面板空白时无需按键。不要在密码提示、菜单或程序运行期间交接。自动交接不发送清行控制键。仅在人工交接模式或手动重试时使用 Ctrl+E、Ctrl+U 清理未提交的输入。
 4. 面板切换至只读后，Agent 核对主机、用户、工作目录和 TTY，再继续原任务。登录仅建立连接，不扩大操作授权。交接后若需要新的凭据，停止自动操作，不要通过聊天或 MCP 输入秘密。
 5. 看到 **READ ONLY** 后，按 `q`、`Esc` 或直接关闭该面板都只会停止旁观。面板在前台命令结束并空闲 30 秒后自动收起。正在执行的前台命令即使没有输出也不会触发空闲计时。可以对 Agent 说「重新打开刚才的 SSH 旁观」，无需再次登录。
 6. 要保留连接，请说「保留这个 SSH 等下次接回」。要结束连接，请明确说「关闭这个 SSH 会话」。关闭整个 Codex 窗口还会触发 MCP 的退出策略，和只关闭旁观面板是两件事。
 
 登录等待上限为 10 分钟。按 `Ctrl+\` 或在交接前关闭登录面板会取消本次登录。验证期间请等到 READ ONLY 再关闭。主机密钥策略由系统 OpenSSH 与本机可信配置决定。面板会在最近活动的 Windows Terminal 窗口打开，多窗口时先确保当前窗口正确。
+
+### 验证过程
+
+识别提示符后，宿主先用独立的 printf 确认终端能收发，再分别检查 Bash、输入 TTY 和 base64。最后通过正式命令通道核实输出 TTY、主机、用户和目录。每步使用独立的随机标记，命令回显本身不会通过验证。SSH 使用分行的 Bash 命令组，并在解析前处理可能插入标记中的 ANSI CSI 控制序列。Jupyter 协议保持不变。
+
+若验证失败，MCP 只报告阶段和固定原因，如终端没有响应、只有输入回显、响应不完整或命令通道未完成。仅凭缺失标记不能断定远端没有执行命令。不要重发或提供认证日志。
 
 ### 没有完成交接时
 
@@ -87,6 +93,8 @@ Codex ── MCP ── 命名管道 ──→ 后台 SSH Host ── ConPTY ─
 ```powershell
 uv run --locked python -m unittest discover -v
 uv run --locked --with asyncssh python smoke_ssh.py
+# 重建连接并组合不同终端宽度、提示符、分片与连续命令
+uv run --locked --with asyncssh python smoke_ssh.py --loop 20
 # 额外打开真实 Windows Terminal 分屏，约需 40 秒
 uv run --locked --with asyncssh python smoke_ssh.py --panes
 ```

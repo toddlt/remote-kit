@@ -55,7 +55,7 @@ class SSHTests(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
         pty.send("}")
         s = Session(pty, "fixture")
-        self.assertTrue(verify(s, Target("fixture"))["tty"])
+        self.assertTrue(verify(s, Target("fixture"), manual=True)["tty"])
         self.assertEqual(s.run("false", 3000)["exit_code"], 1)
         self.assertEqual(s.run("echo user@host", 3000)["output"].strip(), "user@host")
 
@@ -225,14 +225,52 @@ class SSHTests(unittest.TestCase):
         self.clients.call(sid, "close")
         self.assertTrue(path_for(sid).with_suffix(".cancel").exists())
 
+    def test_ssh_frames_with_cursor_sequences_and_split_reads(self):
+        pty = Mock(printable_frames=True)
+        stop = threading.Event()
+        def read():
+            stop.wait()
+            raise EOFError
+        pty.read.side_effect = read
+        session = Session(pty, "fixture")
+        self.addCleanup(stop.set)
+        key = "a1b2c3d4" * 3
+        frame = f"@RK_B{key}@payload@RK_E{key}:0@"
+        with session.cv:
+            for index in range(len(frame)):
+                for step in (1, 3, 17, 256):
+                    session._expect(key)
+                    data = frame[:index] + "\x1b[?25l\x1b[?25h" + frame[index:]
+                    for offset in range(0, len(data), step):
+                        if session.state == "running":
+                            session._feed(data[offset:offset + step])
+                    self.assertEqual(session.state, "idle", (index, step))
+                    self.assertEqual(session.buffer, "payload")
+                    session.buffer = ""
+
+    def test_probe_diagnostics_stop_without_retry_or_terminal_text(self):
+        for reply, echo, reason in [(False, False, "no terminal response"),
+                                    (True, True, "input echoed"),
+                                    (True, False, "terminal responded")]:
+            s = Mock(begin="pending", saw_reply=reply, saw_echo=echo)
+            s.ssh_check.return_value = dict(output="private", exit_code=None, status="running")
+            with self.assertRaisesRegex(ProbeError, reason) as caught:
+                verify(s, Target("fixture"))
+            self.assertNotIn("private", str(caught.exception))
+            s.pty.send.assert_not_called()
+            s.ssh_check.assert_called_once_with("OK")
+            s.run.assert_not_called()
+
     def test_mismatch(self):
         s = Mock()
+        s.ssh_check.return_value = dict(output="OK", exit_code=0)
         s.run.return_value = dict(output="host\nwrong\n/tmp\n/dev/pts/0\n", exit_code=0)
         with self.assertRaises(RuntimeError):
             verify(s, Target("host", expected_user="right"))
 
     def test_probe_line_endings_and_safe_failures(self):
         s = Mock()
+        s.ssh_check.return_value = dict(output="OK", exit_code=0)
         s.run.return_value = dict(output="\r\nhost\r\r\nuser\r\r\n/tmp\r\r\n/dev/pts/0\r\r\n", exit_code=0)
         self.assertEqual(verify(s, Target("host", "host", "user"))["cwd"], "/tmp")
         for code in (None, 41, 42, 43, 1, 0):
