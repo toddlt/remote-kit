@@ -94,7 +94,8 @@ def alive(pid):
 
 
 def public(state):
-    return {k: state[k] for k in ("session_id", "profile", "target", "status", "policy")}
+    return {k: state[k] for k in ("session_id", "profile", "target", "status", "policy", "reason")
+            if k in state}
 
 
 def send(conn, obj):

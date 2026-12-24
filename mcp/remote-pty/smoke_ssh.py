@@ -92,6 +92,12 @@ def local(argv, **kw):
     return original([argv[0], "-F", {str(config)!r}, *argv[1:]], **kw)
 PtyProcess.spawn = local
 ssh_host.target = lambda name: Target("local-test", "fixture", "local")
+verify = ssh_host.verify
+def fail_once(session, dest):
+    verify(session, dest)
+    ssh_host.verify = verify
+    raise ssh_host.ProbeError("Local test: retry verification")
+ssh_host.verify = fail_once
 ssh_host.run(*sys.argv[1:])
 """, encoding="utf-8")
     # Never forward user keystrokes to the test endpoint.
@@ -104,8 +110,8 @@ import ssh_pane
 Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
 ssh_pane.__file__ = __file__
 poll = ssh_pane.Frames.poll
-steps = iter(zip(("First prompt:", "Second prompt:", "fixture-ready$"),
-                 [{answers[0]!r} + chr(13), {answers[1]!r} + chr(13), chr(29)]))
+steps = iter(zip(("First prompt:", "Second prompt:", "fixture-ready$", "HANDOFF PAUSED"),
+                 [{answers[0]!r} + chr(13), {answers[1]!r} + chr(13), chr(29), chr(29)]))
 step = next(steps)
 seen = ""
 def capture(self):
@@ -121,6 +127,8 @@ def fixture_input():
         global step
         time.sleep(.04)
         if step and step[0] in seen:
+            if step[0] == "HANDOFF PAUSED":
+                time.sleep(1)
             value = step[1]
             step = next(steps, None)
             return value
@@ -148,8 +156,10 @@ ssh_pane.main(*sys.argv[1:])
             result = clients.call(sid, "run", text="echo hello", wait=3000, limit=512)
             assert result["output"].strip() == "hello" and result["exit_code"] == 0
 
-        wait_for(lambda: clients.call(sid, "status")["status"] == "idle", 20)
         host_pid = read_state(sid)["pid"]
+        wait_for(lambda: clients.call(sid, "status").get("reason") == "Local test: retry verification", 20)
+        wait_for(lambda: clients.call(sid, "status")["status"] == "idle", 20)
+        print("PASS: handoff retried on the original SSH connection", flush=True)
         pane_pid = int((root / "ssh_pane.pid").read_text())
         assert pane_pid != host_pid and alive(pane_pid)
         check_command()

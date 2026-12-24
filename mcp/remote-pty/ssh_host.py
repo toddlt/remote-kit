@@ -22,6 +22,7 @@ class LocalPTY:
     def __init__(self, process):
         self.process = process
         self.buffer = queue.Queue(128)
+        self.paused = threading.Event()
         threading.Thread(target=self._drain, daemon=True).start()
 
     def _drain(self):
@@ -34,10 +35,22 @@ class LocalPTY:
             self.buffer.put(None)
 
     def read(self):
-        block = self.buffer.get()
-        if block is None:
+        while not self.paused.is_set():
+            try:
+                block = self.buffer.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if block is None:
+                break
+            return block
+        raise EOFError
+
+    def return_to_human(self, session):
+        # Stop the failed probe's reader before the login loop takes over.
+        self.paused.set()
+        if not session.stop.wait(2) or not self.process.isalive():
             raise EOFError
-        return block
+        self.paused.clear()
 
     def send(self, data):
         self.process.write(data)
@@ -87,17 +100,30 @@ def human(pty, read, cancelled, display):
     return False
 
 
+class ProbeError(RuntimeError):
+    """Static messages only. Never include login or shell output."""
+
+
 def verify(session, dest):
     # No user-controlled values in the probe. Session discards pre-marker output.
-    result = session.run('test -n "$BASH_VERSION" && test -t 0 && command -v base64 >/dev/null '
-                         '&& hostname && whoami && pwd && tty', 10000)
-    fields = clean(result["output"]).splitlines()
-    if result["exit_code"] != 0 or len(fields) != 4 or not all(fields):
-        raise RuntimeError("Expected interactive Bash")
+    result = session.run('(test -n "$BASH_VERSION" || exit 41; test -t 0 || exit 42; '
+                         'command -v base64 >/dev/null || exit 43; '
+                         'hostname && whoami && pwd && tty)', 10000)
+    if result["exit_code"] is None:
+        raise ProbeError("No Bash completion marker. Check for an idle Bash prompt.")
+    if result["exit_code"] != 0:
+        raise ProbeError({41: "Bash is required.", 42: "No interactive TTY.",
+                          43: "Missing base64."}.get(result["exit_code"],
+                                                    "Host, user, directory or TTY check failed."))
+    # Some PTYs emit CR CR LF, and shell hooks can add blank lines.
+    fields = [line for line in clean(result["output"]).splitlines() if line.strip()]
+    if len(fields) != 4:
+        raise ProbeError("Unexpected probe output. Check shell hooks and terminal formatting.")
     host, user, cwd, tty = fields
-    if (dest.expected_host and host != dest.expected_host) or (
-            dest.expected_user and user != dest.expected_user):
-        raise RuntimeError("Target mismatch")
+    if dest.expected_host and host != dest.expected_host:
+        raise ProbeError("Host does not match expected_host.")
+    if dest.expected_user and user != dest.expected_user:
+        raise ProbeError("User does not match expected_user.")
     return dict(hostname=host, user=user, cwd=cwd, tty=tty)
 
 
@@ -228,18 +254,27 @@ def run(sid, name, policy):
                 "  Ctrl+\\ or closing this pane cancels login.\n\n")
         pty = spawn(dest)
         state("waiting_auth")
-        if not human(pty, Frames(sys.stdin.buffer).read_key, cancel.exists, display):
+        keys = Frames(sys.stdin.buffer)
+        while human(pty, keys.read_key, cancel.exists, display):
+            state("verifying")
+            display("\n  Checking remote Bash and target...\n")
+            session = Session(pty, name)
+            try:
+                info = verify(session, dest)
+            except ProbeError as exc:
+                pty.return_to_human(session)
+                state("waiting_auth", reason=str(exc))
+                send_frame(sys.stdout.buffer, {"retry": True, "display":
+                    f"\n  HANDOFF PAUSED  /  {exc}\n  SSH still connected. HUMAN CONTROL.\n"
+                    "  At the final shell, start bash if needed. Press Ctrl+] to retry.\n"})
+                continue
+            break
+        else:
             return
         sys.stdin.close()
-        state("verifying")
-        display("\n  Checking remote Bash and target...\n")
-        session = Session(pty, name)
-        info = verify(session, dest)
         if cancel.exists():
             return
         host = Host(session, info, policy)
-        host.observe(True, handoff)
-        sys.stdout.close()
         key = secrets.token_bytes(32)
         sealed = win32crypt.CryptProtectData(key, None, None, None, None, 1).hex()
         with Listener(pipe(sid), family="AF_PIPE", authkey=key) as listener:
@@ -247,6 +282,14 @@ def run(sid, name, policy):
                 state("ready", value, auth=sealed)
 
             threading.Thread(target=host.serve, args=(listener, update), daemon=True).start()
+            try:
+                display("\n  Bash verified. Starting read-only viewer...\n")
+                host.observe(True, handoff)
+            except Exception:
+                with suppress(Exception):
+                    display("\n  Viewer unavailable. SSH verified. Check ssh_status.\n")
+            with suppress(OSError):
+                sys.stdout.close()
             update(policy)
             deadline = time.monotonic() + 120
             while not (cancel.exists() or session.stop.is_set() or host.done.wait(0.2)):

@@ -13,6 +13,8 @@ description: 通过 remote-pty MCP 在 Windows 分屏中连接 SSH（人工密�
 
 ## SSH 登录（Windows Terminal）
 
+交接显示 HANDOFF PAUSED 或 `ssh_status` 返回 `reason` 时，告诉用户具体检查原因并等待其在原面板人工处理。不要重新登录、自动发送探测命令或索取登录日志。仅在用户已到达最终主机的空闲 Shell 时才建议使用 Bash 并再次按 Ctrl+]。旁观失败时先核实 SSH 状态，不要直接重连。
+
 - 用户要求 SSH 时先用 `ssh_list()` 核对已有宿主。当前进程已接入用 `ssh_status(session_id)`。需要继续已分离的已认证连接时用 `ssh_resume(session_id)`。不要用 Jupyter 的 profile、attach 或 resume 工具接入 SSH。
 - 新连接只调用一次 `ssh_connect(target, policy="auto")`。目标是本机连接名、OpenSSH 别名或 user@host。用户要求保留时用 persistent。告知用户在右侧核对主机指纹、按提示登录，到最终主机空闲 Bash 提示符后按 Ctrl+]。不要索取、记录、转发密码或 OTP，也不要模拟交接键。
 - waiting_auth 和 verifying 阶段每隔几秒用 `ssh_status(session_id)` 轮询，只允许查看状态或按用户要求 close 取消。失败后不反复尝试登录。交接后先核对 hostname、user、tty 和初始 cwd，目标不明先澄清。再次要求密码或 OTP 时停止自动输入。

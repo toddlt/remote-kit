@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from filelock import Timeout
 from session import Session
-from ssh_host import Host, human, verify
+from ssh_host import Host, LocalPTY, ProbeError, human, verify
 from ssh_link import SSHClients, SSHError, Target, path_for, pipe, publish, target
 from test_observer import EchoPTY
 
@@ -109,6 +109,38 @@ class SSHTests(unittest.TestCase):
         s.run.return_value = dict(output="host\nwrong\n/tmp\n/dev/pts/0\n", exit_code=0)
         with self.assertRaises(RuntimeError):
             verify(s, Target("host", expected_user="right"))
+
+    def test_probe_line_endings_and_safe_failures(self):
+        s = Mock()
+        s.run.return_value = dict(output="\r\nhost\r\r\nuser\r\r\n/tmp\r\r\n/dev/pts/0\r\r\n", exit_code=0)
+        self.assertEqual(verify(s, Target("host", "host", "user"))["cwd"], "/tmp")
+        for code in (None, 41, 42, 43, 1, 0):
+            s.run.return_value = dict(output="private-login-text", exit_code=code)
+            with self.assertRaises(ProbeError) as caught:
+                verify(s, Target("host"))
+            self.assertNotIn("private-login-text", str(caught.exception))
+
+    def test_retry_keeps_original_pty(self):
+        remote = Queue()
+        process = Mock()
+        def read(_):
+            data = remote.get()
+            if data is None:
+                raise EOFError
+            return data
+        process.read.side_effect = read
+        self.addCleanup(remote.put, None)
+        pty = LocalPTY(process)
+        first = Session(pty, "fixture")
+        pty.return_to_human(first)
+        self.assertTrue(first.stop.is_set())
+        process.close.assert_not_called()
+        remote.put("human input prompt")
+        self.assertEqual(pty.buffer.get(timeout=2), "human input prompt")
+        second = Session(pty, "fixture", replay_key="second")
+        remote.put("\x1eEsecond:0\x1f")
+        self.assertTrue(second.replay_verified())
+        pty.return_to_human(second)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows IPC")
     def test_ipc(self):

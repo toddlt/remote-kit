@@ -13,6 +13,12 @@
 
 登录等待上限为 10 分钟。按 `Ctrl+\` 或在交接前关闭登录面板会取消本次登录。验证期间请等到 READ ONLY 再关闭。主机密钥策略由系统 OpenSSH 与本机可信配置决定。面板会在最近活动的 Windows Terminal 窗口打开，多窗口时先确保当前窗口正确。
 
+### 按 Ctrl+] 后没有完成交接
+
+- 看到 `Checking remote Bash and target...` 表示交接键已被识别。它不能证明已经进入最终目标的 Shell。OTP 提示由 OpenSSH 与服务端的认证流程决定。仅凭 VS Code 有连接，无法确认本次 SSH 是否复用连接或免于二次认证。
+- 如果出现 `HANDOFF PAUSED`，且 SSH 进程仍在运行，面板恢复人工控制，MCP 仅返回固定的检查原因。先确认终端在接收什么输入。如果已在最终主机的空闲 Shell 但使用 Zsh 等其他 Shell，可手动运行 `bash` 后再按 Ctrl+]。不要在登录提示或菜单中发送 Shell 命令。主机或用户不符时先核实目标。
+- 出现 `Bash verified` 后，旁观面板初始化失败不会主动终止已验证的连接。让 Agent 用 `ssh_status` 查看状态，再按需调用 `observe`。如果 SSH 进程本身已退出，无法在原进程重试。
+
 ## 可选的本机连接配置
 
 可以直接给出 OpenSSH 别名或 `user@host`。需要固定目标校验时，在本机 `~/.remote-kit/config.toml` 添加以下内容，不要将它提交到仓库。

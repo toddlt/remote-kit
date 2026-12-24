@@ -78,6 +78,8 @@ def login(child):
                 if "viewer" in message:
                     print("\033[2J\033[H", end="", flush=True)
                     return message["viewer"]
+                if message.get("retry"):
+                    submitted = False
                 print(message["display"], end="", flush=True)
                 continue
             if submitted:
@@ -116,4 +118,4 @@ if __name__ == "__main__":
         main(*sys.argv[1:])
     except (EOFError, OSError, ValueError, KeyboardInterrupt):
         print("\nSSH login ended. Check ssh_list before reconnecting.")
-        time.sleep(2)
+        time.sleep(12)
