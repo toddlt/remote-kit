@@ -1,6 +1,6 @@
 ---
 name: remote-use
-description: 通过 remote-pty MCP 在 Windows 分屏中连接 SSH（人工密码和 OTP 认证），或按 Jupyter profile 查询 VTraining 任务和容器，连接、复用和共享远程终端。支持 v list、v show、v exec、worker 日志、xpu-smi 和 SGLang 调试。不适用于本地 Docker 或普通 Jupyter 笔记本。
+description: 通过 remote-pty MCP 在 Windows 分屏中连接 SSH（人工认证、自动交接），或按 Jupyter profile 查询 VTraining 任务和容器，连接、复用和共享远程终端。支持 v list、v show、v exec、worker 日志、xpu-smi 和 SGLang 调试。不适用于本地 Docker 或普通 Jupyter 笔记本。
 ---
 
 ## 连接方式
@@ -16,8 +16,8 @@ description: 通过 remote-pty MCP 在 Windows 分屏中连接 SSH（人工密�
 交接显示 HANDOFF PAUSED 或 `ssh_status` 返回 `reason` 时，告诉用户具体检查原因并等待其在原面板人工处理。不要重新登录、自动发送探测命令或索取登录日志。仅在用户已到达最终主机的空闲 Shell 时才建议使用 Bash 并再次按 Ctrl+]。旁观失败时先核实 SSH 状态，不要直接重连。
 
 - 用户要求 SSH 时先用 `ssh_list()` 核对已有宿主。当前进程已接入用 `ssh_status(session_id)`。需要继续已分离的已认证连接时用 `ssh_resume(session_id)`。不要用 Jupyter 的 profile、attach 或 resume 工具接入 SSH。
-- 新连接只调用一次 `ssh_connect(target, policy="auto")`。目标是本机连接名、OpenSSH 别名或 user@host。用户要求保留时用 persistent。告知用户在右侧核对主机指纹、按提示登录，到最终主机空闲 Bash 提示符后按 Ctrl+]。不要索取、记录、转发密码或 OTP，也不要模拟交接键。
-- waiting_auth 和 verifying 阶段每隔几秒用 `ssh_status(session_id)` 轮询，只允许查看状态或按用户要求 close 取消。失败后不反复尝试登录。交接后先核对 hostname、user、tty 和初始 cwd，目标不明先澄清。再次要求密码或 OTP 时停止自动输入。
+- 新连接只调用一次 `ssh_connect(target, policy="auto")`。目标是本机连接名、OpenSSH 别名或 user@host。用户要求保留时用 persistent。默认登录后自动交接，仅在登录提示出现时让用户在右侧自行处理，无需额外按键。对于必须保留菜单、配置了 RemoteCommand、禁止远程命令的目标，按需使用 handoff="manual"，让用户到最终主机的空闲 Bash 提示符按 Ctrl+]。不要索取、记录、转发密码或 OTP，也不要模拟交接键。
+- 用 `ssh_status(session_id, wait_ms=5000)` 轮询。waiting_auth 表示登录尚未确认，authenticated 表示远端已执行启动命令，verifying 表示正在验证 Bash，handoff_paused 表示已尝试交接但仍未获得执行权限。区分登录和工具可用性，不能从等待状态推断密码错误或未登录。认证完成前，只允许查看状态或按用户要求 close 取消。失败后不反复尝试登录。交接后先核对 hostname、user、tty 和初始 cwd，目标不明先澄清。再次要求密码或 OTP 时停止自动输入。
 - 用返回的 session_id 和完整 profile（含 ssh: 前缀）按下文 Bash 规则执行命令。交接后原面板自动转为只读，按 q、Esc 或关闭面板仅停止旁观。空闲 30 秒自动收起。用户要求重新旁观时调用 `observe(session_id, profile=P, enabled=true)`，要求收起时用 enabled=false，P 为本次 SSH 返回的 profile。不要因此重复登录、分离或结束会话。分离时用 disconnect，明确结束才 close。不要承诺跨断网或重启恢复。
 
 ## VTraining 的 profile 选择

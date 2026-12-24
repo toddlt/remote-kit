@@ -11,9 +11,11 @@ import sys
 import threading
 import time
 import tomllib
+from typing import Literal
 
 from filelock import FileLock
 
+Handoff = Literal["auto", "manual"]
 
 class SSHError(Exception):
     """Messages must contain no terminal data or secrets."""
@@ -24,6 +26,7 @@ class Target:
     host: str
     expected_host: str = ""
     expected_user: str = ""
+    handoff: Handoff = "auto"
 
 
 def target(name):
@@ -40,11 +43,13 @@ def target(name):
         return Target(name)
     if (not isinstance(entry, dict) or entry.get("type") != "ssh"
             or entry.get("auth", "interactive") != "interactive"
-            or set(entry) - {"type", "auth", "host", "expected_host", "expected_user"}
+            or entry.get("handoff", "auto") not in ("auto", "manual")
+            or set(entry) - {"type", "auth", "host", "expected_host", "expected_user", "handoff"}
             or not all(isinstance(v, str) and v.isprintable() for v in entry.values())
             or not re.fullmatch(pattern, entry.get("host", ""), re.ASCII)):
         raise SSHError("Invalid SSH connection definition in ~/.remote-kit/config.toml")
-    return Target(entry["host"], entry.get("expected_host", ""), entry.get("expected_user", ""))
+    return Target(entry["host"], entry.get("expected_host", ""), entry.get("expected_user", ""),
+                  entry.get("handoff", "auto"))
 
 
 def folder():
@@ -106,14 +111,14 @@ def receive(conn):
     return json.loads(conn.recv_bytes(2_000_000))
 
 
-def launch(sid, name, policy):
+def launch(sid, name, policy, handoff):
     if sys.platform != "win32":
         raise SSHError("SSH requires local Windows Terminal and Windows OpenSSH")
     wt = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/WindowsApps/wt.exe"
     args = [str(wt), "-w", "0", "split-pane", "-V", "--size", "0.42", "--title",
             "Remote Kit | SSH", "--suppressApplicationTitle",
             sys.executable, "-E", "-s", "-u", str(Path(__file__).with_name("ssh_pane.py").resolve()),
-            sid, name, policy]
+            sid, name, policy, handoff]
     subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
     for _ in range(80):
@@ -179,16 +184,17 @@ class SSHClients:
         self.links = {}
         self.guard = threading.Lock()
 
-    def open(self, name=None, policy="auto", sid=None):
+    def open(self, name=None, policy="auto", sid=None, handoff=None):
         if not sid:
-            target(name)
+            dest = target(name)
+            handoff = handoff or dest.handoff
             sid = "ssh-" + secrets.token_hex(16)
         elif read_state(sid)["status"] != "ready":
             raise SSHError("Only authenticated hosts can be resumed")
         link = Link(sid)
         try:
             if name:
-                launch(sid, name, policy)
+                launch(sid, name, policy, handoff)
             result = link.call("status")
             with self.guard:
                 self.links[sid] = link

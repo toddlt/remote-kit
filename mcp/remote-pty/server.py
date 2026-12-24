@@ -16,7 +16,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from lifecycle import Policy, Record, saved, should_close
 from observer import Observer
 from session import Session
-from ssh_link import SSHClients, SSHError
+from ssh_link import Handoff, SSHClients, SSHError
 from transport import checked, open_pty, profile_info
 
 sessions = {}
@@ -66,21 +66,24 @@ def tool(fn):
 
 
 @tool
-def ssh_connect(target: str, policy: Policy = "auto") -> dict[str, object]:
-    """Start Windows OpenSSH in a new pane. Human enters credentials and presses Ctrl+].
-    Only pass an OpenSSH alias, user@host or configured name. Poll ssh_status until idle.
+def ssh_connect(target: str, policy: Policy = "auto", handoff: Handoff | None = None) -> dict[str, object]:
+    """Start OpenSSH. User handles any login prompts in the pane. Automatic Bash handoff by default.
+    Use manual for menu gateways or existing RemoteCommand. Poll ssh_status until verified idle.
     """
-    return ssh.open(name=target, policy=policy)
+    return ssh.open(name=target, policy=policy, handoff=handoff)
 
 
 @tool
 def ssh_status(session_id: str, wait_ms: int = 0) -> dict[str, object]:
-    """Check handoff without reading login text. Verify host/user before using the returned profile."""
+    """waiting_auth: login not confirmed. authenticated: SSH connected, awaiting Bash.
+    handoff_paused: shell verification failed; MCP cannot yet issue commands.
+    Keep the connection, explain reason, wait for manual retry. Only use SSH after verified idle.
+    """
     deadline = time.monotonic() + min(30000, max(0, wait_ms)) / 1000
     while True:
         result = ssh.call(session_id, "status")
         left = deadline - time.monotonic()
-        if result["status"] not in ("waiting_auth", "verifying") or left <= 0:
+        if result["status"] not in ("waiting_auth", "authenticated", "verifying") or left <= 0:
             return result
         time.sleep(min(left, 0.25))
 

@@ -6,16 +6,17 @@
 
 1. 在仓库的 `mcp/remote-pty` 下运行 `uv sync --locked` 并重启 Codex。已有 OpenSSH 别名可以直接使用，端口、IdentityFile 和 ProxyJump 交由 `~/.ssh/config` 管理。
 2. 对 Agent 说「用 SSH 连接 dev，登录后检查磁盘空间」。右侧 Windows Terminal 面板启动无窗口的 SSH 宿主。确认目标正确，按命令行提示完成登录。只在右侧输入密码和 OTP。
-3. 确认已进入最终主机的 Bash 空闲提示符，当前行没有未提交的输入，再按 **Ctrl+]**。不要在密码提示、菜单、尚在执行的程序或嵌套登录过程中交接。
+3. 默认自动交接，无需额外按键。登录成功并收到 Bash 的首次就绪标记后，面板显示 `Checking remote Bash and target...`，验证通过即转入只读。若终端已有空闲 Bash 提示符却长时间没有交接，可以按 Ctrl+] 手动触发。不要在密码提示、菜单或程序运行期间交接。探测前会发送 Ctrl+E、Ctrl+U 清除 Bash Readline 中未提交的字符。
 4. 面板切换至只读后，Agent 核对主机、用户、工作目录和 TTY，再继续原任务。登录仅建立连接，不扩大操作授权。交接后若需要新的凭据，停止自动操作，不要通过聊天或 MCP 输入秘密。
 5. 看到 **READ ONLY** 后，按 `q`、`Esc` 或直接关闭该面板都只会停止旁观。面板在前台命令结束并空闲 30 秒后自动收起。正在执行的前台命令即使没有输出也不会触发空闲计时。可以对 Agent 说「重新打开刚才的 SSH 旁观」，无需再次登录。
 6. 要保留连接，请说「保留这个 SSH 等下次接回」。要结束连接，请明确说「关闭这个 SSH 会话」。关闭整个 Codex 窗口还会触发 MCP 的退出策略，和只关闭旁观面板是两件事。
 
 登录等待上限为 10 分钟。按 `Ctrl+\` 或在交接前关闭登录面板会取消本次登录。验证期间请等到 READ ONLY 再关闭。主机密钥策略由系统 OpenSSH 与本机可信配置决定。面板会在最近活动的 Windows Terminal 窗口打开，多窗口时先确保当前窗口正确。
 
-### 按 Ctrl+] 后没有完成交接
+### 没有完成交接时
 
 - 看到 `Checking remote Bash and target...` 表示交接键已被识别。它不能证明已经进入最终目标的 Shell。OTP 提示由 OpenSSH 与服务端的认证流程决定。仅凭 VS Code 有连接，无法确认本次 SSH 是否复用连接或免于二次认证。
+- `waiting_auth` 表示登录尚未确认，`authenticated` 表示远端已经开始执行启动命令，`verifying` 表示正在探测，`handoff_paused` 表示已尝试交接但探测没通过。旧版本把交接失败也记为 waiting_auth。SSH 使用可打印标记并在命令返回后直接报告退出码，保留提示符钩子处理 Ctrl+C。Jupyter 的控制字符协议保持不变。
 - 如果出现 `HANDOFF PAUSED`，且 SSH 进程仍在运行，面板恢复人工控制，MCP 仅返回固定的检查原因。先确认终端在接收什么输入。如果已在最终主机的空闲 Shell 但使用 Zsh 等其他 Shell，可手动运行 `bash` 后再按 Ctrl+]。不要在登录提示或菜单中发送 Shell 命令。主机或用户不符时先核实目标。
 - 出现 `Bash verified` 后，旁观面板初始化失败不会主动终止已验证的连接。让 Agent 用 `ssh_status` 查看状态，再按需调用 `observe`。如果 SSH 进程本身已退出，无法在原进程重试。
 
@@ -28,11 +29,18 @@
 type = "ssh"
 host = "dev-linux"
 auth = "interactive"
+handoff = "auto"
 expected_host = "dev-linux.example.org"
 expected_user = "developer"
 ```
 
 `host` 对应本机 OpenSSH 目标，`expected_host` 与 `expected_user` 可选，分别精确匹配远端 hostname 和 whoami。通过堡垒机选择具体资产时，填最终主机的信息。别名与实际主机名可能不同，不配置期望值时需要核对返回的信息。SSH 连接配置与 VTraining 的 `~/.vtrainrc.json` 分开。
+
+### 自动与手动模式
+
+自动模式通过 OpenSSH 的远程命令启动登录式交互 Bash。服务端认证完成后才会执行启动命令。启动时先输出本次连接专属的登录标记，再通过 Bash 的首次 PROMPT_COMMAND 输出独立的就绪标记并移除临时钩子。只有收到匹配的就绪标记或用户明确手动交接后，才会发送验证指令。不会把密码、OTP 提示、欢迎语或普通的 $ 和 # 识别为就绪。登录式 Bash 可能与平时的默认 Shell 初始化环境不同。
+
+如果远端启动脚本覆盖了提示符钩子，可以在确认 Bash 空闲后按 Ctrl+]。对于堡垒机菜单、已有 OpenSSH RemoteCommand、禁用远程命令或需要手动选择 Shell 的目标，使用 `ssh_connect(target="dev", handoff="manual")` 或在连接配置中设置 `handoff = "manual"`。手动模式不追加远程启动命令。交接策略与控制退出行为的 policy 独立。
 
 ## 设计决策
 
@@ -45,7 +53,7 @@ Codex ── MCP ── 命名管道 ──→ 后台 SSH Host ── ConPTY ─
 ```
 
 - `ssh_pane.py` 创建无窗口子进程 `ssh_host.py`，通过继承的匿名管道传递键盘输入与登录提示。MCP 不解析密码提示，不转发认证输入，不收集认证输出。登录期间可查询状态或取消。后台程序不得代替用户按交接键。
-- 按键交接后先在宿主内部执行固定探测。只有在 Bash 帧校验、TTY 与配置检查通过后才允许执行命令。未完成或失败不向 Agent 传回认证内容。认证阶段发生错误时请查看右侧面板。
+- 触发交接后先在宿主内部执行固定探测。只有在 Bash 帧校验、TTY 与配置检查通过后才允许执行命令。未完成或失败不向 Agent 传回认证内容。认证阶段发生错误时请查看右侧面板。
 - 交接后关闭匿名管道，原面板通过一次性票据订阅只读事件流。重新旁观时复用同一个后台宿主与命令缓冲，仅展示加入后的事件。交接后的命令和输出可以被 Agent 读取。不要在命令中携带凭据。当前不支持自动向用户交回 sudo 等二次认证的输入权。
 - 本机 MCP 与宿主属于同一受信任 Windows 用户。隔离针对工具协议及意外记录，不能防御有本机同账户任意代码执行权限的恶意程序。本机 SSH 配置及其中的代理命令也必须可信。
 - 首版只覆盖 Windows Terminal。原生 SSH 会话无法从另一条普通 SSH 连接恢复。保留会话依赖原宿主、网络和远端超时策略，不能保证跨重启或断网恢复。macOS PTY 与 Ghostty 仍待适配。
@@ -57,7 +65,7 @@ Codex ── MCP ── 命名管道 ──→ 后台 SSH Host ── ConPTY ─
 | 工具 | 行为 |
 | --- | --- |
 | `ssh_connect(target="dev", policy="auto")` | 启动宿主，返回 session_id、目标和状态。不会替用户登录 |
-| `ssh_status(session_id, wait_ms=5000)` | 在 waiting_auth 或 verifying 时最多等指定时间，单次上限 30 秒。交接后返回当前任务状态和交接时记录的主机、用户、目录、TTY |
+| `ssh_status(session_id, wait_ms=5000)` | 在 waiting_auth、authenticated 或 verifying 时最多等指定时间，单次上限 30 秒。交接后返回当前任务状态和交接时记录的主机、用户、目录、TTY |
 | `ssh_list()` | 查看本机宿主，attached_here 表示当前 MCP 持有连接。ready 表示已完成认证交接，仍需查实际任务状态 |
 | `ssh_resume(session_id)` | 接回已经分离的宿主，沿用同一个 SSH session_id。若另一进程仍持有连接，拒绝接管 |
 

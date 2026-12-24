@@ -58,12 +58,12 @@ class Frames:
         return key
 
 
-def start_host(sid, name, policy):
+def start_host(sid, name, policy, handoff):
     # Do not inherit WT's console or use a console-bound ssh.exe. Only these two
     # anonymous pipes cross the UI boundary, and only during authentication.
     return subprocess.Popen(
         [sys.executable, "-E", "-s", "-u", str(Path(__file__).with_name("ssh_host.py").resolve()),
-         sid, name, policy],
+         sid, name, policy, handoff],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
         creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
 
@@ -80,6 +80,8 @@ def login(child):
                     return message["viewer"]
                 if message.get("retry"):
                     submitted = False
+                if message.get("verifying"):
+                    submitted = True
                 print(message["display"], end="", flush=True)
                 continue
             if submitted:
@@ -96,8 +98,8 @@ def login(child):
                 return None
 
 
-def main(sid, name, policy):
-    child = start_host(sid, name, policy)
+def main(sid, name, policy, handoff):
+    child = start_host(sid, name, policy, handoff)
     try:
         stream = login(child)
     finally:

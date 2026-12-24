@@ -20,6 +20,7 @@ class PTY(Protocol):
 class Session:
     def __init__(self, pty: PTY, target: str, replay_key=None):
         self.pty, self.target = pty, target
+        self.printable = getattr(pty, "printable_frames", False) is True
         self.lock = threading.Lock()
         self.cv = threading.Condition()
         self.stop = threading.Event()
@@ -87,8 +88,9 @@ class Session:
 
     def _expect(self, key):
         self.key = key
-        self.begin = "\x1eB" + key + "\x1f"
-        self.end = re.compile("\x1eE" + re.escape(key) + r":(\d{1,3})(:jobs)?\x1f")
+        prefix, suffix = ("@RK_", "@") if self.printable else ("\x1e", "\x1f")
+        self.begin = prefix + "B" + key + suffix
+        self.end = re.compile(prefix + "E" + re.escape(key) + r":(\d{1,3})(:jobs)?" + suffix)
         self.pending = ""
         self.state, self.code = "running", None
         self.started = time.monotonic()
@@ -123,7 +125,12 @@ class Session:
             self.cv.notify_all()
         else:
             # Hold a possible split frame without delaying normal interactive prompts.
-            pos = data.rfind("\x1e")
+            pos = data.rfind("@" if self.printable else "\x1e")
+            if self.printable and pos >= 0:
+                marker = "@RK_E" + self.key + ":"
+                tail = data[pos:]
+                if not (marker.startswith(tail) or tail.startswith(marker)):
+                    pos = -1
             if pos >= 0 and len(data) - pos < 64:
                 self.pending, data = data[pos:], data[:pos]
             self._append(data)
@@ -159,14 +166,17 @@ class Session:
                 for i in range(0, len(encoded), 2800):
                     lines.append(f" __mcp_src+={encoded[i:i+2800]}\r")
                 source = '"$(printf %s "$__mcp_src" | base64 -d)"'
-            # Bash calls PROMPT_COMMAND even after Ctrl+C interrupts foreground work.
+            # Keep the nonce separate from each printf format so input echo cannot match.
+            prefix, suffix = ("@RK_", "@") if self.printable else (r"\036", r"\037")
+            # SSH prints completion inline. Keep the prompt hook for Ctrl+C.
+            inline = '; __mcp_done "$?"' if self.printable else ""
             lines.append(
                 " PROMPT_COMMAND='__mcp_done \"$?\"'; "
                 " __mcp_done(){ unset PROMPT_COMMAND; "
                 'local __mcp_jobs=""; [[ -n $(jobs -p) ]] && __mcp_jobs=:jobs; '
-                f"printf '\\036E%s:%s%s\\037' {key} \"$1\" \"$__mcp_jobs\"; }}; "
-                f"printf '\\036B%s\\037' {key}; "
-                f"eval -- {source}\r"
+                f"printf '{prefix}E%s:%s%s{suffix}' {key} \"$1\" \"$__mcp_jobs\"; }}; "
+                f"printf '{prefix}B%s{suffix}' {key}; "
+                f"eval -- {source}{inline}\r"
             )
             self._send("".join(lines))
             return self._result(wait_ms, limit)

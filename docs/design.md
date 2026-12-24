@@ -20,7 +20,7 @@ Remote Kit 希望让人和 Agent 都能持续操作远程环境。Agent 通过 M
 | 交互执行 | 独立 Bash PTY、增量输出、退出码、Ctrl+C、多行命令 | 依赖 Bash 提示符机制，未适配任意 Shell |
 | 会话管理 | 同一 worker 可开多个 PTY，退出时按策略回收，跨进程恢复有记录的终端 | 原 session_id 失效，恢复依赖本机记录和 Jupyter 回放 |
 | 实时旁观 | Windows Terminal 只读分屏、操作耗时和状态 | 仅显示加入后的命令和输出，无法重建全屏应用画面 |
-| SSH | Windows OpenSSH、ConPTY、Ctrl+] 交接和重连 | 无需保持旁观面板打开，后台宿主和网络需存活，企业登录待实机验证 |
+| SSH | Windows OpenSSH、ConPTY、自动交接和重连 | 无需保持旁观面板打开，后台宿主和网络需存活，企业登录待实机验证 |
 | 跨平台 | Python 实现和依赖锁文件，提供 macOS 安装步骤 | 目前实机验证覆盖 Windows，Ghostty、Relay、ttyd 接入仍在规划中 |
 
 ## 架构与职责

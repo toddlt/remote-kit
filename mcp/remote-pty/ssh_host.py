@@ -6,6 +6,7 @@ from multiprocessing.connection import Listener
 from pathlib import Path
 import queue
 import secrets
+import shlex
 import sys
 import threading
 import time
@@ -19,6 +20,8 @@ from ssh_pane import Frames, send_frame
 
 
 class LocalPTY:
+    # Jump hosts and terminal renderers can consume ASCII control delimiters.
+    printable_frames = True
     def __init__(self, process):
         self.process = process
         self.buffer = queue.Queue(128)
@@ -66,7 +69,16 @@ class LocalPTY:
         self.process.close(force=True)
 
 
-def spawn(dest):
+def bootstrap():
+    """OpenSSH sends this exec request only after successful authentication."""
+    nonce = secrets.token_hex(16)
+    hook = 'unset PROMPT_COMMAND; printf "\\n@RK_READY_%s@\\n" ' + nonce
+    start = 'printf "\\n@RK_LOGIN_%s@\\n" ' + nonce
+    command = start + ' && exec env ' + shlex.quote("PROMPT_COMMAND=" + hook) + ' bash -il'
+    return command, "@RK_READY_" + nonce + "@"
+
+
+def spawn(dest, command=None):
     from winpty import PtyProcess
     exe = Path(os.environ["SystemRoot"]) / "System32/OpenSSH/ssh.exe"
     if not exe.is_file():
@@ -74,14 +86,22 @@ def spawn(dest):
     env = dict(os.environ, SSH_ASKPASS_REQUIRE="never", PYWINPTY_BACKEND="0")
     for k in ("JUPYTER_URL", "JUPYTER_TOKEN"):
         env.pop(k, None)
-    return LocalPTY(PtyProcess.spawn([str(exe), "-tt", "-o", "EscapeChar=none", "--", dest.host],
-                                     env=env, dimensions=(40, 160)))
+    args = [str(exe), "-tt", "-o", "EscapeChar=none", "--", dest.host]
+    if command:
+        args.append(command)
+    return LocalPTY(PtyProcess.spawn(args, env=env, dimensions=(40, 160)))
 
 
-def human(pty, read, cancelled, display):
-    """Only the local keyboard can transition from authentication to the probe."""
+def human(pty, read, cancelled, display, marker=None, authenticated=None):
+    """Require a fresh shell marker or an explicit local handoff. Never guess from prompts."""
     deadline = time.monotonic() + 600
+    pending = ""
+    login = marker.replace("@RK_READY_", "@RK_LOGIN_") if marker else None
+    hint_at = None
     while not cancelled() and time.monotonic() < deadline:
+        if hint_at and time.monotonic() >= hint_at:
+            display("\n  SSH connected. If the final Bash prompt is idle, press Ctrl+] to hand over.\n")
+            hint_at = None
         for _ in range(128):
             try:
                 block = pty.buffer.get_nowait()
@@ -89,7 +109,25 @@ def human(pty, read, cancelled, display):
                 break
             if block is None:
                 return False
-            display(clean(block))
+            text = pending + block
+            if marker:
+                if login and login in text:
+                    text = text.replace(login, "")
+                    login = None
+                    hint_at = time.monotonic() + 6
+                    if authenticated:
+                        authenticated()
+                before, matched, _ = text.partition(marker)
+                if matched:
+                    display(clean(before))
+                    return not cancelled()
+                # Never withhold a complete authentication prompt.
+                pos = text.rfind("@")
+                pending = text[pos:] if pos >= 0 and (marker.startswith(text[pos:]) or
+                          (login and login.startswith(text[pos:]))) else ""
+                if pending:
+                    text = text[:pos]
+            display(clean(text))
         chars = read()
         if chars == "\x1d":
             return not cancelled()
@@ -106,11 +144,15 @@ class ProbeError(RuntimeError):
 
 def verify(session, dest):
     # No user-controlled values in the probe. Session discards pre-marker output.
+    # Ctrl+E, Ctrl+U: discard any unfinished Readline input without submitting it.
+    session.pty.send("\x05\x15")
     result = session.run('(test -n "$BASH_VERSION" || exit 41; test -t 0 || exit 42; '
                          'command -v base64 >/dev/null || exit 43; '
                          'hostname && whoami && pwd && tty)', 10000)
     if result["exit_code"] is None:
-        raise ProbeError("No Bash completion marker. Check for an idle Bash prompt.")
+        if session.begin:
+            raise ProbeError("Bash probe did not start. Check the prompt and clear any pending input.")
+        raise ProbeError("Bash probe started but did not finish. Check Bash hooks or stalled commands.")
     if result["exit_code"] != 0:
         raise ProbeError({41: "Bash is required.", 42: "No interactive TTY.",
                           43: "Missing base64."}.get(result["exit_code"],
@@ -228,7 +270,7 @@ class Host:
                     self.shutdown()
 
 
-def run(sid, name, policy):
+def run(sid, name, policy, handoff_mode):
     import win32crypt
 
     dest = target(name)
@@ -249,21 +291,26 @@ def run(sid, name, policy):
     try:
         if cancel.exists():
             return
-        display(f"\n  SSH  /  {dest.host}  ·  HUMAN CONTROL\n"
-                "  Log in here. At an idle Bash prompt press Ctrl+] to hand over.\n"
+        command, marker = bootstrap() if handoff_mode == "auto" else (None, None)
+        hint = ("Automatic handoff. Respond only to login prompts." if marker else
+                "Manual handoff: at the final idle Bash prompt press Ctrl+].")
+        display(f"\n  SSH  /  {dest.host}\n  {hint}\n"
                 "  Ctrl+\\ or closing this pane cancels login.\n\n")
-        pty = spawn(dest)
+        pty = spawn(dest, command)
         state("waiting_auth")
         keys = Frames(sys.stdin.buffer)
-        while human(pty, keys.read_key, cancel.exists, display):
+        while human(pty, keys.read_key, cancel.exists, display, marker,
+                    lambda: state("authenticated")):
+            marker = None  # After a failed check, only a human may retry.
             state("verifying")
-            display("\n  Checking remote Bash and target...\n")
+            send_frame(sys.stdout.buffer, {"verifying": True,
+                       "display": "\n  Checking remote Bash and target...\n"})
             session = Session(pty, name)
             try:
                 info = verify(session, dest)
             except ProbeError as exc:
                 pty.return_to_human(session)
-                state("waiting_auth", reason=str(exc))
+                state("handoff_paused", reason=str(exc))
                 send_frame(sys.stdout.buffer, {"retry": True, "display":
                     f"\n  HANDOFF PAUSED  /  {exc}\n  SSH still connected. HUMAN CONTROL.\n"
                     "  At the final shell, start bash if needed. Press Ctrl+] to retry.\n"})

@@ -12,7 +12,7 @@ import asyncssh
 from winpty import PtyProcess
 
 from session import Session
-from ssh_host import human, spawn, verify
+from ssh_host import bootstrap, human, spawn, verify
 from ssh_link import SSHClients, Target, alive, path_for, read_state
 import ssh_link
 
@@ -32,14 +32,17 @@ class Fixture(asyncssh.SSHServer):
 
 async def fixture_shell(process):
     # Deterministic PTY responses only. Never execute incoming text.
+    if process.command:
+        nonce = re.search(r"[a-f0-9]{32}", process.command)[0]
+        process.stdout.write(f"@RK_LOGIN_{nonce}@\r\n@RK_READY_{nonce}@\r\n")
     process.stdout.write("fixture-ready$ ")
     while not process.stdin.at_eof():
         line = await process.stdin.readuntil("\r")
-        marker = re.search(r"036B%s\\037' ([a-f0-9]{24})", line)
+        marker = re.search(r"@RK_B%s@' ([a-f0-9]{24})", line)
         if marker:
             key = marker[1]
             output = "fixture\nlocal\n/tmp\n/dev/pts/0\n" if "hostname" in line else "hello\n"
-            process.stdout.write(f"\x1eB{key}\x1f{output}\x1eE{key}:0\x1f".replace("\n", "\r\n"))
+            process.stdout.write(f"@RK_B{key}@{output}@RK_E{key}:0@".replace("\n", "\r\n"))
     process.exit(0)
 
 
@@ -50,11 +53,12 @@ def exercise(config):
     def isolated(argv, **kwargs):
         return original([argv[0], "-F", str(config), *argv[1:]], **kwargs)
 
+    command, marker = bootstrap()
     with patch.object(PtyProcess, "spawn", side_effect=isolated):
-        pty = spawn(dest)
+        pty = spawn(dest, command)
     seen = []
-    inputs = iter(zip(("First prompt:", "Second prompt:", "fixture-ready$"),
-                      [answers[0] + "\r", answers[1] + "\r", "\x1d"]))
+    inputs = iter(zip(("First prompt:", "Second prompt:"),
+                      [answers[0] + "\r", answers[1] + "\r"]))
     step = next(inputs)
 
     def keyboard():
@@ -68,7 +72,10 @@ def exercise(config):
 
     try:
         deadline = time.monotonic() + 15
-        assert human(pty, keyboard, lambda: time.monotonic() > deadline, seen.append), "login failed"
+        confirmed = []
+        assert human(pty, keyboard, lambda: time.monotonic() > deadline, seen.append,
+                     marker, lambda: confirmed.append(True)), "login failed"
+        assert confirmed == [True]
         assert all(answer not in "".join(seen) for answer in answers)
         s = Session(pty, "local-test")
         assert verify(s, dest)["hostname"] == "fixture"
@@ -110,8 +117,8 @@ import ssh_pane
 Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
 ssh_pane.__file__ = __file__
 poll = ssh_pane.Frames.poll
-steps = iter(zip(("First prompt:", "Second prompt:", "fixture-ready$", "HANDOFF PAUSED"),
-                 [{answers[0]!r} + chr(13), {answers[1]!r} + chr(13), chr(29), chr(29)]))
+steps = iter(zip(("First prompt:", "Second prompt:", "HANDOFF PAUSED"),
+                 [{answers[0]!r} + chr(13), {answers[1]!r} + chr(13), chr(29)]))
 step = next(steps)
 seen = ""
 def capture(self):

@@ -6,12 +6,13 @@ import secrets
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 from filelock import Timeout
 from session import Session
-from ssh_host import Host, LocalPTY, ProbeError, human, verify
+from ssh_host import Host, LocalPTY, ProbeError, bootstrap, human, verify
 from ssh_link import SSHClients, SSHError, Target, path_for, pipe, publish, target
 from test_observer import EchoPTY
 
@@ -39,6 +40,25 @@ class SSHTests(unittest.TestCase):
         with self.assertRaises(SSHError):
             target("lab")
 
+    @unittest.skipUnless(sys.platform == "win32" and Path(
+        r"C:\Program Files\Git\bin\bash.exe").is_file(), "Requires Windows Git Bash")
+    def test_real_bash_handoff_with_stray_brace(self):
+        from winpty import PtyProcess
+        pty = LocalPTY(PtyProcess.spawn(
+            [r"C:\Program Files\Git\bin\bash.exe", "--noprofile", "--norc", "-i"],
+            env=dict(os.environ, PS1="test-ready$ ", INPUTRC="/dev/null"), dimensions=(40, 160)))
+        self.addCleanup(pty.terminate)
+        deadline = time.monotonic() + 5
+        prompt = ""
+        while "test-ready$ " not in prompt:
+            prompt += pty.buffer.get(timeout=max(0.1, deadline - time.monotonic()))
+            self.assertLess(time.monotonic(), deadline)
+        pty.send("}")
+        s = Session(pty, "fixture")
+        self.assertTrue(verify(s, Target("fixture"))["tty"])
+        self.assertEqual(s.run("false", 3000)["exit_code"], 1)
+        self.assertEqual(s.run("echo user@host", 3000)["output"].strip(), "user@host")
+
     def test_input(self):
         pty = Mock(buffer=Queue())
         pty.buffer.put("prompt")
@@ -48,6 +68,42 @@ class SSHTests(unittest.TestCase):
         pty.send.assert_called_once_with("synthetic\r")
         self.assertEqual(seen, ["prompt"])
         self.assertFalse(human(pty, lambda: "\x1c", lambda: False, seen.append))
+
+    def test_auto_requires_fresh_marker(self):
+        command, ready = bootstrap()
+        self.assertNotIn(ready, command)
+        login = ready.replace("READY", "LOGIN")
+        pty = Mock(buffer=Queue())
+        confirmed = Mock()
+        for text in ("Password: ", "OTP: ", "root@host:~# ", command, login[:6], login[6:]):
+            pty.buffer.put(text)
+        def read():
+            confirmed.assert_called_once()
+            pty.send.assert_not_called()
+            pty.buffer.put(ready[:8])
+            pty.buffer.put(ready[8:])
+        self.assertTrue(human(pty, read, lambda: False, Mock(), ready, confirmed))
+        pty.send.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32" and Path(
+        r"C:\Program Files\Git\bin\bash.exe").is_file(), "Requires Windows Git Bash")
+    def test_real_bash_auto(self):
+        from winpty import PtyProcess
+        command, marker = bootstrap()
+        # Skip machine-specific startup files in this local test.
+        command = command.replace("bash -il", "bash --noprofile --norc -il")
+        pty = LocalPTY(PtyProcess.spawn(
+            [r"C:\Program Files\Git\bin\bash.exe", "--noprofile", "--norc", "-c", command],
+            dimensions=(40, 160)))
+        self.addCleanup(pty.terminate)
+        deadline = time.monotonic() + 6
+        confirmed = Mock()
+        self.assertTrue(human(pty, lambda: time.sleep(.02), lambda: time.monotonic() > deadline,
+                              Mock(), marker, confirmed))
+        confirmed.assert_called_once()
+        s = Session(pty, "fixture")
+        self.assertTrue(verify(s, Target("fixture"))["tty"])
+        self.assertEqual(s.run("echo auto")["output"].strip(), "auto")
 
     @unittest.skipUnless(sys.platform == "win32", "Windows anonymous pipes")
     def test_close_before_handoff_cancels(self):
@@ -91,7 +147,7 @@ class SSHTests(unittest.TestCase):
                 self.assertEqual(host.done.is_set(), closes)
 
     def test_auth_gate(self):
-        def start(sid, name, policy):
+        def start(sid, name, policy, handoff):
             publish(sid, profile="ssh:dev", status="waiting_auth", policy=policy, target="dev")
 
         with patch("ssh_link.launch", start):
@@ -138,7 +194,7 @@ class SSHTests(unittest.TestCase):
         remote.put("human input prompt")
         self.assertEqual(pty.buffer.get(timeout=2), "human input prompt")
         second = Session(pty, "fixture", replay_key="second")
-        remote.put("\x1eEsecond:0\x1f")
+        remote.put("@RK_Esecond:0@")
         self.assertTrue(second.replay_verified())
         pty.return_to_human(second)
 
