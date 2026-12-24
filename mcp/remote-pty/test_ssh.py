@@ -1,5 +1,6 @@
 from multiprocessing.connection import Listener
 from pathlib import Path
+import os
 from queue import Queue
 import secrets
 import sys
@@ -47,6 +48,47 @@ class SSHTests(unittest.TestCase):
         pty.send.assert_called_once_with("synthetic\r")
         self.assertEqual(seen, ["prompt"])
         self.assertFalse(human(pty, lambda: "\x1c", lambda: False, seen.append))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows anonymous pipes")
+    def test_close_before_handoff_cancels(self):
+        from ssh_pane import Frames, send_frame
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb", buffering=0) as source:
+            keys = Frames(source)
+            with os.fdopen(writer, "wb", buffering=0) as sink:
+                send_frame(sink, "test\r")
+                self.assertEqual(keys.read_key(), "test\r")
+            pty = Mock(buffer=Queue())
+            self.assertFalse(human(pty, keys.read_key, lambda: False, Mock()))
+            pty.send.assert_not_called()
+
+    def test_idle_view_is_independent_of_session(self):
+        from observer import Observer
+        s = Session(EchoPTY(), "dev")
+        self.addCleanup(s.shutdown, False)
+        host = Host(s, dict(hostname="fixture"), "persistent")
+        s.observer = Observer()
+        s.observer.ready.set()
+        s.observer.last_event -= 31
+        s.state = "running"
+        host.expire_view()
+        self.assertTrue(s.observed)
+        s.state = "idle"
+        host.expire_view()
+        self.assertFalse(s.observed)
+        self.assertEqual(s.run("echo online")["exit_code"], 0)
+        self.assertFalse(host.done.is_set())
+
+    def test_shutdown_policies(self):
+        for policy, running, closes in [("auto", False, True), ("auto", True, False),
+                                        ("persistent", False, False), ("ephemeral", True, True)]:
+            with self.subTest(policy=policy, running=running):
+                s = Session(EchoPTY(), "dev")
+                self.addCleanup(s.shutdown, False)
+                host = Host(s, {}, policy)
+                s.state = "running" if running else "idle"
+                host.shutdown()
+                self.assertEqual(host.done.is_set(), closes)
 
     def test_auth_gate(self):
         def start(sid, name, policy):

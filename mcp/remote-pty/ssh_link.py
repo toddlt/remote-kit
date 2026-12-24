@@ -75,7 +75,7 @@ def read_state(sid):
     try:
         return json.loads(path_for(sid).read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise SSHError("SSH host unavailable or closed. Check the Windows Terminal pane.") from None
+        raise SSHError("SSH host unavailable or closed. Check ssh_list.") from None
 
 
 def alive(pid):
@@ -111,7 +111,7 @@ def launch(sid, name, policy):
     wt = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/WindowsApps/wt.exe"
     args = [str(wt), "-w", "0", "split-pane", "-V", "--size", "0.42", "--title",
             "Remote Kit | SSH", "--suppressApplicationTitle",
-            sys.executable, "-E", "-s", "-u", str(Path(__file__).with_name("ssh_host.py").resolve()),
+            sys.executable, "-E", "-s", "-u", str(Path(__file__).with_name("ssh_pane.py").resolve()),
             sid, name, policy]
     subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -124,7 +124,7 @@ def launch(sid, name, policy):
 
 
 class Link:
-    """Hold one local lease per pane, including while the user is authenticating."""
+    """Hold one local lease per host, including while the user is authenticating."""
     def __init__(self, sid):
         self.sid = sid
         self.lock = threading.RLock()

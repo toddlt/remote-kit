@@ -41,7 +41,7 @@ codex mcp add remote-pty -- "$service/.venv/bin/python" "$service/server.py"
 
 ### SSH 快速开始（Windows）
 
-本机已配置 OpenSSH 别名时，重启 Codex 后直接说「用 SSH 连接 dev，登录后检查磁盘空间」。在右侧面板自行登录，到空闲 Bash 提示符按 Ctrl+]。右侧面板托管 SSH 进程，关闭它会断开连接。只用 SSH 时可跳过 Jupyter 配置。
+本机已配置 OpenSSH 别名时，重启 Codex 后直接说「用 SSH 连接 dev，登录后检查磁盘空间」。在右侧面板自行登录，到空闲 Bash 提示符按 Ctrl+]。看到 READ ONLY 后可按 q 或 Esc 关闭面板，后台 SSH 仍可使用。命令结束后面板空闲 30 秒会自动收起，随时可以说「重新打开 SSH 旁观」。只用 SSH 时可跳过 Jupyter 配置。
 
 ### 每台机器单独配置 Jupyter
 

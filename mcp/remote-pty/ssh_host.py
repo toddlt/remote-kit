@@ -1,21 +1,21 @@
-"""Independent Windows Terminal pane. Human authentication never uses MCP."""
+"""Console-free SSH host. The login pane and observers can exit independently."""
+from contextlib import suppress
 import os
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Listener
 from pathlib import Path
 import queue
 import secrets
-import subprocess
 import sys
 import threading
 import time
 
 from lifecycle import should_close
-from observer import Observer
+from observer import Observer, launch_windows
 from session import Session
 from ssh_link import path_for, pipe, publish, receive, send, target
-from viewer import clean, render
-from xterm import windows_input
+from viewer import clean
+from ssh_pane import Frames, send_frame
 
 
 class LocalPTY:
@@ -107,13 +107,45 @@ class Host:
         self.info = info
         self.policy = policy
         self.done = threading.Event()
-        self.observer = Observer()
-        self.observer.ready.set()
-        self.s.observer = self.observer
+        self.claimed = threading.Event()
+
+    def observe(self, enabled, launch=launch_windows):
+        with self.s.observer_lock:
+            if not enabled:
+                if self.s.observer:
+                    self.s.observer.stop(immediate=True)
+                return
+            if self.s.observed:
+                return
+            stream = Observer()
+            stream.start({"SSH": self.s.target, "Host": self.info["hostname"],
+                          "User": self.info.get("user", ""), "Idle": "30s · SSH stays connected"}, launch)
+            with self.s.cv:
+                if self.s.stop.is_set():
+                    stream.stop(immediate=True)
+                    raise EOFError
+                self.s.observer = stream
+                if self.s.state == "running":
+                    self.s.emit("status", "Joined a running command")
+
+    def expire_view(self):
+        with self.s.cv:
+            if (self.s.observed and self.s.state == "idle"
+                    and time.monotonic() - self.s.observer.last_event >= 30):
+                self.s.observer.stop(immediate=True)
 
     def shutdown(self):
         if should_close(self.policy, self.s.state, self.s.background):
             self.done.set()
+        else:
+            self.observe(False)
+
+    def end_view(self):
+        # Let the viewer display final output briefly without keeping SSH alive.
+        stream = self.s.observer
+        if stream and not stream.immediate:
+            stream.stop()
+            stream.done.wait(0.75)
 
     def dispatch(self, msg):
         op = msg["op"]
@@ -125,10 +157,11 @@ class Host:
                 raise ValueError
             self.policy = msg["policy"]
         elif op == "observe":
-            self.s.observer = self.observer if msg["enabled"] else None
+            self.observe(msg["enabled"])
         elif op == "close":
             return dict(status="closed")
         elif op == "disconnect":
+            self.observe(False)
             return dict(status="detached")
         elif op not in ("status", "shutdown"):
             raise ValueError
@@ -146,6 +179,7 @@ class Host:
                 self.done.set()
                 return
             with conn:
+                self.claimed.set()
                 try:
                     while True:
                         msg = receive(conn)
@@ -178,57 +212,60 @@ def run(sid, name, policy):
         publish(sid, profile="ssh:" + name, target=dest.host, status=status,
                 policy=current, **extra)
 
-    print(f"\n  SSH  /  {dest.host}  ·  HUMAN CONTROL")
-    print("  Login here. At an idle Bash prompt press Ctrl+] to hand over.")
-    print("  Ctrl+\\ cancels. Closing this pane ends SSH.\n", flush=True)
-    state("waiting_auth")
+    def display(text):
+        send_frame(sys.stdout.buffer, {"display": text})
+
+    def handoff(port, ticket):
+        send_frame(sys.stdout.buffer, {"viewer": [port, ticket]})
+
     pty = None
+    host = None
     try:
         if cancel.exists():
             return
+        display(f"\n  SSH  /  {dest.host}  ·  HUMAN CONTROL\n"
+                "  Log in here. At an idle Bash prompt press Ctrl+] to hand over.\n"
+                "  Ctrl+\\ or closing this pane cancels login.\n\n")
         pty = spawn(dest)
-        with windows_input() as read:
-            if not human(pty, read, cancel.exists, lambda text: print(text, end="", flush=True)):
-                return
-            state("verifying")
-            print("\n  Checking remote Bash and target...", flush=True)
-            session = Session(pty, name)
-            info = verify(session, dest)
-            if cancel.exists():
-                return
-            host = Host(session, info, policy)
-            key = secrets.token_bytes(32)
-            sealed = win32crypt.CryptProtectData(key, None, None, None, None, 1).hex()
-            with Listener(pipe(sid), family="AF_PIPE", authkey=key) as listener:
-                def update(value):
-                    state("ready", value, auth=sealed)
+        state("waiting_auth")
+        if not human(pty, Frames(sys.stdin.buffer).read_key, cancel.exists, display):
+            return
+        sys.stdin.close()
+        state("verifying")
+        display("\n  Checking remote Bash and target...\n")
+        session = Session(pty, name)
+        info = verify(session, dest)
+        if cancel.exists():
+            return
+        host = Host(session, info, policy)
+        host.observe(True, handoff)
+        sys.stdout.close()
+        key = secrets.token_bytes(32)
+        sealed = win32crypt.CryptProtectData(key, None, None, None, None, 1).hex()
+        with Listener(pipe(sid), family="AF_PIPE", authkey=key) as listener:
+            def update(value):
+                state("ready", value, auth=sealed)
 
-                threading.Thread(target=host.serve, args=(listener, update), daemon=True).start()
-                print("\033[2J\033[H\033[96m  SSH   /   READ ONLY\033[0m")
-                print(f"  {dest.host}  ·  {info['user']}@{info['hostname']}")
-                print("  Closing this pane ends SSH. Ctrl+\\ ends this connection.\n", flush=True)
-                update(policy)
-                subprocess.Popen([str(Path(os.environ["LOCALAPPDATA"]) / "Microsoft/WindowsApps/wt.exe"),
-                                  "-w", "0", "move-focus", "left"], creationflags=subprocess.CREATE_NO_WINDOW,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                while not (cancel.exists() or host.done.is_set() or session.stop.is_set()):
-                    if read() == "\x1c":
-                        break
-                    for _ in range(256):
-                        try:
-                            render(host.observer.events.get_nowait())
-                        except queue.Empty:
-                            break
+            threading.Thread(target=host.serve, args=(listener, update), daemon=True).start()
+            update(policy)
+            deadline = time.monotonic() + 120
+            while not (cancel.exists() or session.stop.is_set() or host.done.wait(0.2)):
+                if not host.claimed.is_set() and time.monotonic() >= deadline:
+                    break
+                host.expire_view()
+    except Exception:
+        with suppress(Exception):
+            display("\nSSH connection or handoff failed. Check login, Bash, TTY and expected host/user.\n")
+        raise
     finally:
+        if pty:
+            with suppress(Exception):
+                pty.terminate()
+        if host:
+            host.end_view()
         path_for(sid).unlink(missing_ok=True)
         cancel.unlink(missing_ok=True)
-        if pty:
-            pty.terminate()
 
 
 if __name__ == "__main__":
-    try:
-        run(*sys.argv[1:])
-    except Exception:
-        print("\nSSH connection or handoff failed. Check login, Bash, TTY and expected host/user.")
-        time.sleep(5)
+    run(*sys.argv[1:])

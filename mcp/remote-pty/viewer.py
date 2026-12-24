@@ -72,7 +72,7 @@ def show(port, ticket):
     return False
 
 
-if __name__ == "__main__":
+def view(port, ticket):
     if os.name == "nt" and sys.stdout.isatty():
         import ctypes
         import msvcrt
@@ -83,7 +83,7 @@ if __name__ == "__main__":
         if kernel.GetConsoleMode(handle, ctypes.byref(mode)):
             kernel.SetConsoleMode(handle, mode.value | 4)
     try:
-        if show(int(sys.argv[1]), sys.argv[2]) is not False:
+        if show(port, ticket) is not False:
             print("\n  Stream ended  ·  [q] Close  ·  auto-close in 30s")
             if sys.stdin.isatty() and sys.stdout.isatty():
                 for _ in range(300):
@@ -92,3 +92,7 @@ if __name__ == "__main__":
                     time.sleep(0.1)
     except (OSError, ValueError, KeyboardInterrupt):
         pass
+
+
+if __name__ == "__main__":
+    view(int(sys.argv[1]), sys.argv[2])

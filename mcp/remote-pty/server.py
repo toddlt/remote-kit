@@ -87,13 +87,13 @@ def ssh_status(session_id: str, wait_ms: int = 0) -> dict[str, object]:
 
 @tool
 def ssh_list() -> list[dict[str, object]]:
-    """List local SSH host panes, including detached ones. SSH profiles are separate from Jupyter."""
+    """List local background SSH hosts, including detached ones. SSH profiles are separate from Jupyter."""
     return ssh.listing()
 
 
 @tool
 def ssh_resume(session_id: str) -> dict[str, object]:
-    """Acquire a detached, authenticated SSH pane on this machine. No login input is sent."""
+    """Acquire a detached, authenticated SSH host on this machine. No login input is sent."""
     return ssh.open(sid=session_id)
 
 
@@ -304,7 +304,7 @@ def set_policy(session_id: str, policy: Policy, profile: str | None = None) -> d
 def observe(session_id: str, profile: str | None = None,
             enabled: bool = True) -> dict[str, object]:
     """Open a read-only Windows Terminal split for live commands and output. Disable to stop.
-    Targets the most recently active window. No replay. Requires local Windows Terminal.
+    Targets the most recently active window. For SSH, reopen or stop viewing without ending SSH.
     """
     if session_id.startswith("ssh-"):
         return ssh.call(session_id, "observe", profile, enabled=enabled)

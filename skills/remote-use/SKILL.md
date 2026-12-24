@@ -16,7 +16,7 @@ description: 通过 remote-pty MCP 在 Windows 分屏中连接 SSH（人工密�
 - 用户要求 SSH 时先用 `ssh_list()` 核对已有宿主。当前进程已接入用 `ssh_status(session_id)`。需要继续已分离的已认证连接时用 `ssh_resume(session_id)`。不要用 Jupyter 的 profile、attach 或 resume 工具接入 SSH。
 - 新连接只调用一次 `ssh_connect(target, policy="auto")`。目标是本机连接名、OpenSSH 别名或 user@host。用户要求保留时用 persistent。告知用户在右侧核对主机指纹、按提示登录，到最终主机空闲 Bash 提示符后按 Ctrl+]。不要索取、记录、转发密码或 OTP，也不要模拟交接键。
 - waiting_auth 和 verifying 阶段每隔几秒用 `ssh_status(session_id)` 轮询，只允许查看状态或按用户要求 close 取消。失败后不反复尝试登录。交接后先核对 hostname、user、tty 和初始 cwd，目标不明先澄清。再次要求密码或 OTP 时停止自动输入。
-- 用返回的 session_id 和完整 profile（含 ssh: 前缀）按下文 Bash 规则执行命令。右侧面板自动转为只读，不再另开分屏。它同时托管 SSH，关窗会结束连接。保留时用 disconnect 并提醒保持面板打开。明确结束才 close。不要承诺可跨断网或关窗恢复。
+- 用返回的 session_id 和完整 profile（含 ssh: 前缀）按下文 Bash 规则执行命令。交接后原面板自动转为只读，按 q、Esc 或关闭面板仅停止旁观。空闲 30 秒自动收起。用户要求重新旁观时调用 `observe(session_id, profile=P, enabled=true)`，要求收起时用 enabled=false，P 为本次 SSH 返回的 profile。不要因此重复登录、分离或结束会话。分离时用 disconnect，明确结束才 close。不要承诺跨断网或重启恢复。
 
 ## VTraining 的 profile 选择
 

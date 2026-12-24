@@ -1,8 +1,9 @@
-"""Windows local-only OpenSSH/ConPTY test. uv run --with asyncssh python smoke_ssh.py"""
+"""Windows loopback OpenSSH/ConPTY test. Add --panes to exercise Windows Terminal."""
 import asyncio
 from pathlib import Path
 import re
 import secrets
+import sys
 import tempfile
 import time
 from unittest.mock import patch
@@ -12,7 +13,8 @@ from winpty import PtyProcess
 
 from session import Session
 from ssh_host import human, spawn, verify
-from ssh_link import Target
+from ssh_link import SSHClients, Target, alive, path_for, read_state
+import ssh_link
 
 answers = [secrets.token_hex(8), secrets.token_hex(4)]
 
@@ -77,6 +79,103 @@ def exercise(config):
         pty.terminate()
 
 
+def pane_test(config):
+    """Exercise visible Windows Terminal panes against only our isolated local fixture."""
+    root = config.parent
+    bootstrap = f"import sys\nsys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+    (root / "ssh_host.py").write_text(bootstrap + f"""
+import ssh_host
+from ssh_link import Target
+from winpty import PtyProcess
+original = PtyProcess.spawn
+def local(argv, **kw):
+    return original([argv[0], "-F", {str(config)!r}, *argv[1:]], **kw)
+PtyProcess.spawn = local
+ssh_host.target = lambda name: Target("local-test", "fixture", "local")
+ssh_host.run(*sys.argv[1:])
+""", encoding="utf-8")
+    # Never forward user keystrokes to the test endpoint.
+    (root / "ssh_pane.py").write_text(bootstrap + f"""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import time
+import ssh_pane
+Path(__file__).with_suffix(".pid").write_text(str(os.getpid()))
+ssh_pane.__file__ = __file__
+poll = ssh_pane.Frames.poll
+steps = iter(zip(("First prompt:", "Second prompt:", "fixture-ready$"),
+                 [{answers[0]!r} + chr(13), {answers[1]!r} + chr(13), chr(29)]))
+step = next(steps)
+seen = ""
+def capture(self):
+    global seen
+    frame = poll(self)
+    if frame:
+        seen += frame.get("display", "")
+    return frame
+ssh_pane.Frames.poll = capture
+@contextmanager
+def fixture_input():
+    def read():
+        global step
+        time.sleep(.04)
+        if step and step[0] in seen:
+            value = step[1]
+            step = next(steps, None)
+            return value
+    yield read
+ssh_pane.windows_input = fixture_input
+ssh_pane.main(*sys.argv[1:])
+""", encoding="utf-8")
+
+    clients = SSHClients()
+    sid = None
+    try:
+        with patch.object(ssh_link, "__file__", str(root / "ssh_link.py")):
+            info = clients.open(name="local-test", policy="persistent")
+        sid = info["session_id"]
+
+        def wait_for(predicate, timeout):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if predicate():
+                    return
+                time.sleep(0.2)
+            raise TimeoutError("Host did not reach expected state")
+
+        def check_command():
+            result = clients.call(sid, "run", text="echo hello", wait=3000, limit=512)
+            assert result["output"].strip() == "hello" and result["exit_code"] == 0
+
+        wait_for(lambda: clients.call(sid, "status")["status"] == "idle", 20)
+        host_pid = read_state(sid)["pid"]
+        pane_pid = int((root / "ssh_pane.pid").read_text())
+        assert pane_pid != host_pid and alive(pane_pid)
+        check_command()
+        print("Connected. Waiting for idle pane expiry...", flush=True)
+        wait_for(lambda: not clients.call(sid, "status")["observing"], 40)
+        wait_for(lambda: not alive(pane_pid), 6)
+        assert alive(host_pid)
+        check_command()
+        clients.call(sid, "disconnect")
+        clients.open(sid=sid)
+        assert clients.call(sid, "observe", enabled=True)["observing"]
+        check_command()
+        time.sleep(1)
+        assert not clients.call(sid, "observe", enabled=False)["observing"]
+        check_command()
+        assert read_state(sid)["pid"] == host_pid
+        print("PASS: pane expired, background command, resume, reopen, stop, command")
+    finally:
+        try:
+            if sid:
+                clients.call(sid, "close")
+                wait_for(lambda: not path_for(sid).exists(), 6)
+        finally:
+            clients.shutdown()
+
+
 async def main():
     key = asyncssh.generate_private_key("ssh-ed25519")
     async with asyncssh.listen("127.0.0.1", 0, server_factory=Fixture, server_host_keys=[key],
@@ -90,6 +189,8 @@ async def main():
                               f'  UserKnownHostsFile "{hosts.as_posix()}"\n  StrictHostKeyChecking yes\n'
                               "  PreferredAuthentications keyboard-interactive\n  User local\n")
             await asyncio.to_thread(exercise, config)
+            if "--panes" in sys.argv:
+                await asyncio.to_thread(pane_test, config)
 
 
 if __name__ == "__main__":
