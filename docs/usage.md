@@ -1,7 +1,5 @@
 # remote-pty
 
-SSH 登录请查看 [Windows SSH 使用说明](ssh.md)。下文的 profile、终端编号和恢复规则适用于 Jupyter。
-
 本机 Codex 通过 stdio 启动 server.py。xterm.py 是原客户端的独立副本，复用本机 Jupyter 配置。只读旁观启动时会短暂监听本机回环端口。具有工具访问权的客户端能以当前平台账号在容器里执行任意 Shell 命令。仅供受信任的客户端使用，不要在命令里传入密钥，命令和输出可能保留在历史或终端回放中。
 
 ## 配置与迁移

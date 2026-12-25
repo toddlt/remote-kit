@@ -7,7 +7,6 @@ from functools import wraps
 from hashlib import sha256
 import secrets
 import threading
-import time
 
 from filelock import Timeout
 from mcp.server.fastmcp import FastMCP
@@ -16,14 +15,12 @@ from mcp.server.fastmcp.exceptions import ToolError
 from lifecycle import Policy, Record, saved, should_close
 from observer import Observer
 from session import Session
-from ssh_link import Handoff, SSHClients, SSHError
 from transport import checked, open_pty, profile_info
 
 sessions = {}
 controls = {}
 discovery_lock = threading.Lock()
 registry = threading.RLock()
-ssh = SSHClients()
 
 
 @asynccontextmanager
@@ -34,7 +31,6 @@ async def lifetime(app):
         # Stdio clients grant a short grace period after EOF.
         with ThreadPoolExecutor(max_workers=12) as pool:
             futures = [pool.submit(finish, s, None) for s in list(sessions.values())]
-            futures.append(pool.submit(ssh.shutdown))
             futures.extend(pool.submit(c.shutdown, True) for c in controls.values())
             for future in futures:
                 if future.exception():
@@ -51,8 +47,6 @@ def tool(fn):
     async def call(*args, **kwargs):
         try:
             return await asyncio.to_thread(fn, *args, **kwargs)
-        except SSHError as exc:
-            raise ToolError(str(exc)) from None
         except Timeout:
             raise ToolError("Terminal in use by another local session.") from None
         except ToolError:
@@ -63,51 +57,6 @@ def tool(fn):
                             "Check target and session state before retrying.") from None
     mcp.tool()(call)
     return fn
-
-
-@tool
-def ssh_connect(target: str, policy: Policy = "auto", handoff: Handoff | None = None,
-                wait_ms: int = 30000) -> dict[str, object]:
-    """Start OpenSSH. User handles any login prompts in the pane. Automatic Bash handoff by default.
-    Default auto requests a normal interactive shell without appending any remote command.
-    Use manual for menus or exec only for servers providing a PTY to remote commands.
-    Waits up to 30s for verified idle or a problem. Use wait_ms=0 to return immediately.
-    """
-    result = ssh.open(name=target, policy=policy, handoff=handoff)
-    if wait_ms > 0 and result["status"] in STARTING:
-        return ssh_status(result["session_id"], wait_ms)
-    return result
-
-
-STARTING = ("waiting_auth", "authenticated", "verifying")
-
-
-@tool
-def ssh_status(session_id: str, wait_ms: int = 0) -> dict[str, object]:
-    """waiting_auth: login not confirmed. authenticated: SSH connected, awaiting Bash.
-    Use wait_ms=30000 while starting. Only issue commands after verified idle.
-    handoff_required or handoff_paused: stop polling, report reason once.
-    Never request login output, repeated hotkeys or automatic reconnection.
-    """
-    deadline = time.monotonic() + min(30000, max(0, wait_ms)) / 1000
-    while True:
-        result = ssh.call(session_id, "status")
-        left = deadline - time.monotonic()
-        if result["status"] not in STARTING or left <= 0:
-            return result
-        time.sleep(min(left, 0.25))
-
-
-@tool
-def ssh_list() -> list[dict[str, object]]:
-    """List local background SSH hosts, including detached ones. SSH profiles are separate from Jupyter."""
-    return ssh.listing()
-
-
-@tool
-def ssh_resume(session_id: str) -> dict[str, object]:
-    """Acquire a detached, authenticated SSH host on this machine. No login input is sent."""
-    return ssh.open(sid=session_id)
 
 
 @tool
@@ -302,8 +251,6 @@ def list_sessions(profile: str | None = None) -> list[dict[str, object]]:
 @tool
 def set_policy(session_id: str, policy: Policy, profile: str | None = None) -> dict[str, object]:
     """Change the shutdown policy of an attached session without restarting it."""
-    if session_id.startswith("ssh-"):
-        return ssh.call(session_id, "set_policy", profile, policy=policy)
     s = lookup(session_id, profile)
     with s.lock:
         if s.stop.is_set():
@@ -317,10 +264,8 @@ def set_policy(session_id: str, policy: Policy, profile: str | None = None) -> d
 def observe(session_id: str, profile: str | None = None,
             enabled: bool = True) -> dict[str, object]:
     """Open a read-only Windows Terminal split for live commands and output. Disable to stop.
-    Targets the most recently active window. For SSH, reopen or stop viewing without ending SSH.
+    Targets the most recently active window. No replay. Requires local Windows Terminal.
     """
-    if session_id.startswith("ssh-"):
-        return ssh.call(session_id, "observe", profile, enabled=enabled)
     s = lookup(session_id, profile)
     with s.observer_lock:
         if not enabled:
@@ -352,8 +297,6 @@ def exec_command(session_id: str, command: str, yield_time_ms: int = 1000,
     """Run Bash in the same PTY. State persists. Poll write_stdin while running or more=true.
     Up to 64 KiB UTF-8. Wait capped at 30s. Keep PROMPT_COMMAND and __mcp_* reserved.
     """
-    if session_id.startswith("ssh-"):
-        return ssh.call(session_id, "run", profile, text=command, wait=yield_time_ms, limit=max_chars)
     s = lookup(session_id, profile)
     return dict(s.run(command, yield_time_ms, max_chars), profile=s.pty.profile)
 
@@ -362,15 +305,11 @@ def exec_command(session_id: str, command: str, yield_time_ms: int = 1000,
 def write_stdin(session_id: str, chars: str = "", yield_time_ms: int = 1000,
                 max_chars: int = 32000, profile: str | None = None) -> dict[str, object]:
     """Poll with empty chars or send raw input to running work. CR enters, Ctrl+C interrupts."""
-    if session_id.startswith("ssh-"):
-        return ssh.call(session_id, "write", profile, text=chars, wait=yield_time_ms, limit=max_chars)
     s = lookup(session_id, profile)
     return dict(s.write(chars, yield_time_ms, max_chars), profile=s.pty.profile)
 
 
 def remove(sid, terminate, profile):
-    if sid.startswith("ssh-"):
-        return ssh.call(sid, "close" if terminate else "disconnect", profile)
     s = lookup(sid, profile)
     with s.lock, registry:
         if sessions.get(sid) is not s:

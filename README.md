@@ -7,10 +7,9 @@
 - [remote-use 技能](skills/remote-use/SKILL.md) 负责选择 profile、管理会话和调用工具。
 - [remote-pty MCP](mcp/remote-pty/) 通过 stdio 提供任务发现、容器连接、命令执行、交互输入和旁观工具。
 - [使用与架构说明](docs/usage.md) 介绍会话生命周期、输出限制和扩展接口。
-- [项目背景、架构决策与路线图](docs/design.md) 说明为何采用持久 PTY，如何隔离 profile，以及未来如何接入 Ghostty 和其他终端。
-- [Windows SSH 人工登录](docs/ssh.md) 介绍分屏认证、自动交接、宿主生命周期和本地验证。
+- [项目背景、架构决策与路线图](docs/design.md) 说明为何采用持久 PTY，如何隔离 profile，以及未来如何接入 Ghostty、SSH 和其他终端。
 
-目前支持通过 Jupyter Terminal 访问 VTraining worker，以及通过 Windows Terminal 和系统 OpenSSH 连接交互式 Bash。SSH 已通过本机回环测试，真实企业登录流程需要单独验证。macOS 可以按下方步骤安装和开发，尚未实机验证。Ghostty 分屏和 macOS SSH 后端仍待实现。
+目前支持通过 Jupyter Terminal 访问 VTraining worker。自动分屏已在 Windows Terminal 验证。macOS 可以按下方步骤安装和开发，尚未实机验证。Ghostty 分屏和原生 SSH 后端仍待实现。
 
 ## 本地安装
 
@@ -38,10 +37,6 @@ mkdir -p "$HOME/.codex/skills"
 ln -s "$PWD/skills/remote-use" "$HOME/.codex/skills/"
 codex mcp add remote-pty -- "$service/.venv/bin/python" "$service/server.py"
 ```
-
-### SSH 快速开始（Windows）
-
-本机已配置 OpenSSH 别名时，重启 Codex 后直接说「用 SSH 连接 dev，登录后检查磁盘空间」。所有目标默认使用普通 SSH 交互登录，无需为只支持交互式终端的网关另写配置。只在右侧面板按需处理登录提示，识别常见 Bash 提示符并通过验证后自动交接。连接工具默认最多等待 30 秒，验证通过就立即返回。面板空白时无需按键，交接异常会同步给 Agent。看到 READ ONLY 后可按 q 或 Esc 关闭面板，后台 SSH 仍可使用。命令结束后面板空闲 30 秒会自动收起，随时可以说「重新打开 SSH 旁观」。只用 SSH 时可跳过 Jupyter 配置。
 
 ### 每台机器单独配置 Jupyter
 
