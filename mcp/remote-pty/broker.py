@@ -185,8 +185,14 @@ class Broker:
                 self.views.last_event = time.monotonic()
                 self.s.observer = self.views
 
-    def human(self, conn, gate=None, state=None):
-        send(conn, {"display": f"\n  {self.name}  /  HUMAN CONTROL\n" +
+    def human(self, conn, gate=None, state=None, redraw=False):
+        interactive = state is None  # Only after a verified session was handed to the user.
+        if redraw:
+            # At a known idle Bash only, clear the internal command history
+            # from the visible screen before ConPTY repaints at the new size.
+            self.s.pty.send("\x0c")
+            time.sleep(.15)
+        send(conn, {"interactive": interactive, "display": f"\n  {self.name}  /  HUMAN CONTROL\n" +
             ("  Automatic handoff after SSH login.\n" if gate else
              "  At the final idle Bash prompt, press Ctrl+] to give control to Agent.\n") +
             "  Ctrl+\\ closes the pane.\n"})
@@ -196,14 +202,20 @@ class Broker:
             if time.monotonic() >= deadline:
                 raise TimeoutError
             try:
-                text = self.raw.get(timeout=.02)
+                text = self.raw.get(timeout=0 if conn.poll() else .008)
                 if gate:
                     text = gate.feed(text, lambda: state("authenticated"))
-                send(conn, {"display": clean(text)})
+                # Keep terminal controls for interactive rendering. Login and
+                # observer traffic remain separate and text-only.
+                send(conn, {"terminal": text} if interactive else {"display": clean(text)})
             except queue.Empty:
                 pass
             if conn.poll():
                 key = receive(conn)
+                if isinstance(key, dict):
+                    if interactive and "size" in key:
+                        self.s.pty.resize(*key["size"])
+                    continue
                 if key == "\x1d":
                     break
                 if not key or key == "\x1c":
@@ -224,6 +236,11 @@ class Broker:
         if state:
             state("verifying")
         send(conn, {"enabled": False, "display": "\n  Checking Bash and target...\n"})
+        if interactive:
+            # Never parse command frames at a narrow user-pane width. Let
+            # ConPTY finish repainting before sending the first check.
+            self.s.pty.resize(160, 40)
+            time.sleep(.3)
         info = verify(self.s, self.dest)
         if self.info and any(info[k] != self.info[k] for k in ("hostname", "user", "tty")):
             raise VerificationError("Host, user or TTY changed during takeover.")
@@ -237,6 +254,7 @@ class Broker:
         if self.owner not in ("agent", "paused") or self.s.state != "idle" or self.s.buffer:
             return {"error": "Takeover requires idle Bash with no unread output."}
         conn = panel()
+        redraw = self.owner == "agent"
         self.owner = "human"
         self.failure = None
         self.observe(False)
@@ -244,7 +262,7 @@ class Broker:
         def work():
             try:
                 with conn:
-                    self.human(conn)
+                    self.human(conn, redraw=redraw)
             except VerificationError as exc:
                 self.failure = str(exc)
                 self.owner = "paused"

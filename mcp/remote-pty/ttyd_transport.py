@@ -30,6 +30,7 @@ class TtydPTY:
         self.name = "ttyd"
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.ws = None
+        self.size = (160, 40)
         with socket.socket() as local:
             local.bind(("127.0.0.1", 0))
             port = local.getsockname()[1]
@@ -58,7 +59,7 @@ class TtydPTY:
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(.05)
-            self.ws.send_binary(json.dumps(dict(AuthToken=token, columns=160, rows=40)).encode())
+            self.ws.send_binary(json.dumps(dict(AuthToken=token, columns=self.size[0], rows=self.size[1])).encode())
             self.ws.settimeout(None)
         except Exception:
             self.terminate()
@@ -76,6 +77,15 @@ class TtydPTY:
 
     def send(self, text):
         self.ws.send_binary(b"0" + text.encode())
+
+    def resize(self, columns, rows):
+        if not (type(columns) is int and type(rows) is int and
+                2 <= columns <= 1000 and 2 <= rows <= 500):
+            return
+        if (columns, rows) != self.size:
+            payload = json.dumps(dict(columns=columns, rows=rows)).encode()
+            self.ws.send_binary(b"1" + payload)
+            self.size = (columns, rows)
 
     def ping(self):
         self.ws.ping()

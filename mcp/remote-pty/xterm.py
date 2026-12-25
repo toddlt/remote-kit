@@ -58,7 +58,7 @@ def terminal_input():
 
 
 @contextmanager
-def windows_input():
+def windows_input(*, poll_ms=100, vt_screen=False):
     """Forward Windows Terminal VT input, including mouse reports."""
     import ctypes
     import msvcrt
@@ -101,7 +101,7 @@ def windows_input():
     decoder = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
 
     def read():
-        result = kernel.WaitForSingleObject(stdin, 100)
+        result = kernel.WaitForSingleObject(stdin, poll_ms)
         if result == 258:  # WAIT_TIMEOUT
             return None
         if result != 0:
@@ -123,7 +123,8 @@ def windows_input():
     # Enable VT input translation for mouse reports and output ANSI rendering.
     set_mode(stdin, (input_mode & ~(0x0001 | 0x0002 | 0x0004)) | 0x0200)
     try:
-        set_mode(stdout, output_mode | 0x0001 | 0x0004)
+        # VT screens defer wrapping at the right margin until the next glyph.
+        set_mode(stdout, output_mode | 0x0001 | 0x0004 | (0x0008 if vt_screen else 0))
         yield read
     finally:
         try:

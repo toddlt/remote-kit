@@ -31,11 +31,15 @@ class Fixture(asyncssh.SSHServer):
 BASH = r"C:\Program Files\Git\bin\bash.exe"
 
 
+sizes = []
+
+
 async def shell(process):
     assert process.get_terminal_type() and not process.command
     proc = PtyProcess.spawn([BASH, "--noprofile", "--norc", "-i"], dimensions=(40,160),
-        env=dict(os.environ, PS1="(test_env) user@local-test:~$ ", INPUTRC="/dev/null"))
+        env=dict(os.environ, PS1="(test_env) user@local-test:~$ ", INPUTRC="/dev/null", TERM="xterm-256color"))
 
+    proc.write(r""" bind '"\e[3~": delete-char'""" + "\r")
     if "--readonly" in sys.argv:
         proc.write(" PROMPT_COMMAND=':'; readonly PROMPT_COMMAND; printf 'HOOK%s\\n' OK\r")
         pending = ""
@@ -47,13 +51,22 @@ async def shell(process):
     async def forward():
         try:
             while block := await asyncio.to_thread(proc.read, 32768):
-                process.stdout.write(block)
+                # The target simulates Linux, not a second Windows keyboard encoder.
+                process.stdout.write(block.replace("\x1b[?9001h", ""))
         except (EOFError, OSError):
             pass
 
     task = asyncio.create_task(forward())
     try:
-        while data := await process.stdin.read(4096):
+        while True:
+            try:
+                data = await process.stdin.read(4096)
+            except asyncssh.TerminalSizeChanged as resize:
+                sizes.append((resize.width, resize.height))
+                proc.setwinsize(resize.height, resize.width)
+                continue
+            if not data:
+                break
             proc.write(data)
     finally:
         proc.close(force=True)
@@ -106,29 +119,42 @@ from pathlib import Path
 flag = Path(__file__).with_suffix(".second")
 steps = [("First prompt:",{answers[0]!r}+chr(13)),("Second prompt:",{answers[1]!r}+chr(13))]
 if flag.exists():
-    steps = [("HUMAN CONTROL","export FROM_PANEL=verified; echo PANEL_OK"+chr(13)),
+    steps = [("HUMAN CONTROL",chr(12)),
+             ("HUMAN CONTROL","export FROM_PANEL=verifieX"),
+             ("verifieX",chr(127)+"dZ"),
+             ("dZ",chr(27)+"[D"+chr(27)+"[3~; echo PANEL"+chr(39)+chr(39)+"_OK"+chr(13)),
              ("PANEL_OK",chr(29))]
 flag.touch()
 seen = ""
 def receive(conn):
     global seen
     msg = original(conn)
-    seen += msg.get("display","")
+    seen += msg.get("display","") + msg.get("terminal","")
     return msg
 original = ttyd_pane.receive
 ttyd_pane.receive = receive
 @contextlib.contextmanager
-def fixture_input():
+def fixture_input(**kwargs):
     def read():
         time.sleep(.025)
         if steps and steps[0][0] in seen:
             time.sleep(.35)
             return steps.pop(0)[1]
-    yield read
+    if {panes!r}:
+        with original_input(**kwargs):
+            yield read
+    else:
+        yield read
+original_input = ttyd_pane.windows_input
 ttyd_pane.windows_input = fixture_input
 if not {panes!r}:
     from viewer import show
     ttyd_pane.view = show
+    ttyd_pane.pane_size = lambda: (78,24)
+    def rendered(text):
+        if chr(27)+"[2J" in text and "PANEL_OK" not in seen:
+            flag.with_suffix(".clear").touch()
+    ttyd_pane.write_terminal = rendered
 ttyd_pane.main(*sys.argv[1:])
 """, encoding="utf-8")
     clients = Brokers()
@@ -138,7 +164,7 @@ ttyd_pane.main(*sys.argv[1:])
         return clients.call(sid, op, "ttyd:local-test", **kw)
 
     def wait():
-        end = time.monotonic()+25
+        end = time.monotonic()+14
         while time.monotonic()<end:
             status = call("status")
             if status["status"] == "idle":
@@ -189,6 +215,10 @@ ttyd_pane.main(*sys.argv[1:])
             assert call("takeover")["status"] == "human"
             denied()
             assert wait()["tty"] == first["tty"]
+            if not panes:
+                assert (78, 24) in sizes and sizes[-1] == (160, 40), sizes
+                assert (root / "ttyd_pane.clear").exists(), "no erase-screen received"
+            print("PASS pane dimensions", sizes, flush=True)
             expected = f"{pid} verified verified"
             assert command("echo $$ $FROM_AGENT $FROM_PANEL") == expected
             print("PASS exclusive human takeover and return to same Bash", flush=True)
