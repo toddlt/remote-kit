@@ -25,6 +25,10 @@ class MCPContract(unittest.IsolatedAsyncioTestCase):
                             "list_saved", "resume", "forget_saved"}
                 for name in required:
                     self.assertIn("profile", tools[name]["properties"])
+                self.assertTrue({"ttyd_connect", "ttyd_status", "ttyd_resume", "ttyd_list",
+                                 "ttyd_watch", "ttyd_takeover"} <= tools.keys())
+                denied = await client.call_tool("ttyd_connect", {"target": "-bad"})
+                self.assertTrue(denied.isError)
                 profiles = await client.call_tool("list_profiles", {})
                 self.assertEqual(profiles.structuredContent, {"profiles": [], "default": None})
                 config = Path(temp) / ".vtrainrc.json"

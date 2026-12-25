@@ -32,7 +32,9 @@ class Observer:
         self.ready = threading.Event()
         self.done = threading.Event()
         self.stopping = threading.Event()
+        self.immediate = False
         self.skipped = 0
+        self.last_event = time.monotonic()
 
     @property
     def active(self):
@@ -57,6 +59,7 @@ class Observer:
     def publish(self, kind, text):
         if not self.active:
             return
+        self.last_event = time.monotonic()
         for i in range(0, len(text), 8192):
             try:
                 self.events.put_nowait((kind, text[i:i+8192], self.skipped, time.time()))
@@ -65,7 +68,8 @@ class Observer:
                 self.skipped += len(text) - i
                 break
 
-    def stop(self):
+    def stop(self, *, immediate=False):
+        self.immediate = immediate
         self.stopping.set()
 
     @staticmethod
@@ -98,11 +102,14 @@ class Observer:
                         self._send(conn, metadata)
                         self.ready.set()
                         while True:
+                            if self.immediate:
+                                return
                             try:
                                 event = self.events.get(timeout=0.4)
                             except queue.Empty:
                                 if self.stopping.is_set():
-                                    self._send(conn, ["end", "", self.skipped, time.time()])
+                                    if not self.immediate:
+                                        self._send(conn, ["end", "", self.skipped, time.time()])
                                     return
                                 event = None
                             self._send(conn, event)

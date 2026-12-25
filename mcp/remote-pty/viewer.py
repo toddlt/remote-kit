@@ -23,6 +23,26 @@ def quit_pressed():
     return False
 
 
+def render(event):
+    kind, raw, dropped, stamp = event
+    now = datetime.datetime.fromtimestamp(stamp).strftime("%H:%M:%S")
+    text = clean(raw)
+    if dropped:
+        print(f"\n[skipped {dropped} characters]")
+    if kind == "command":
+        print(f"\n\033[96m{now}  $ {text}\033[0m")
+    elif kind == "output":
+        print(text, end="")
+    elif kind == "exit":
+        color = 92 if text.startswith("0 ") else 93
+        print(f"\n\033[{color}m{now}  exit {text}\033[0m")
+    elif kind == "end":
+        return
+    else:
+        print(f"\n{now}  {text}")
+    sys.stdout.flush()
+
+
 def show(port, ticket):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
         conn.sendall(ticket.encode("ascii"))
@@ -45,27 +65,14 @@ def show(port, ticket):
                         print(f"  {clean(key):<10} {clean(val)}")
                     print("  " + "─" * 36)
                     continue
-                kind, raw, dropped, stamp = event
-                now = datetime.datetime.fromtimestamp(stamp).strftime("%H:%M:%S")
-                text = clean(raw)
-                if dropped:
-                    print(f"\n[skipped {dropped} characters]")
-                if kind == "command":
-                    print(f"\n\033[96m{now}  $ {text}\033[0m")
-                elif kind == "output":
-                    print(text, end="")
-                elif kind == "exit":
-                    color = 92 if text.startswith("0 ") else 93
-                    print(f"\n\033[{color}m{now}  exit {text}\033[0m")
-                elif kind == "end":
+                if event[0] == "end":
                     return
-                else:
-                    print(f"\n{now}  {text}")
+                render(event)
             sys.stdout.flush()
     return False
 
 
-if __name__ == "__main__":
+def view(port, ticket):
     if os.name == "nt" and sys.stdout.isatty():
         import ctypes
         import msvcrt
@@ -76,7 +83,7 @@ if __name__ == "__main__":
         if kernel.GetConsoleMode(handle, ctypes.byref(mode)):
             kernel.SetConsoleMode(handle, mode.value | 4)
     try:
-        if show(int(sys.argv[1]), sys.argv[2]) is not False:
+        if show(port, ticket) is not False:
             print("\n  Stream ended  ·  [q] Close  ·  auto-close in 30s")
             if sys.stdin.isatty() and sys.stdout.isatty():
                 for _ in range(300):
@@ -85,3 +92,7 @@ if __name__ == "__main__":
                     time.sleep(0.1)
     except (OSError, ValueError, KeyboardInterrupt):
         pass
+
+
+if __name__ == "__main__":
+    view(int(sys.argv[1]), sys.argv[2])

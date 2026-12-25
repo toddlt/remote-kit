@@ -79,4 +79,4 @@ codex mcp add remote-pty -- "$PWD\.venv\Scripts\python.exe" "$PWD\server.py"
 
 - transport.py 负责 Jupyter API、WebSocket 和进入 VTraining worker。首次进入等待以 # 或 $ 结束的提示符。
 - session.py 定义 PTY 协议和 Bash 命令边界。依赖 Bash、base64 和可用的 PROMPT_COMMAND。保留 __mcp_* 变量及函数名。命令上限 64 KiB。输入输出是文本流，没有全屏终端画面重建。
-- server.py 提供工具、会话注册和生命周期。添加 SSH 时实现 PTY 的 send、read、ping、detach、terminate 和 name，新增 SSH 连接入口并复用 Session。SSH 需独立处理主机密钥校验、认证与目标验证。普通 SSH 断开后不保证 Shell 留存，可用 tmux 实现重连。VTraining 任务查询仅适用于该平台。
+- server.py 提供工具、会话注册和生命周期。[本地 ttyd](ttyd.md) 使用独立 Broker，通过单条 WebSocket 复用 Session。SSH 需独立处理主机密钥校验、认证与目标验证。普通 SSH 断开后不保证 Shell 留存，可用 tmux 实现重连。VTraining 任务查询仅适用于该平台。

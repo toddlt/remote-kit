@@ -7,6 +7,7 @@ from functools import wraps
 from hashlib import sha256
 import secrets
 import threading
+import time
 
 from filelock import Timeout
 from mcp.server.fastmcp import FastMCP
@@ -15,12 +16,14 @@ from mcp.server.fastmcp.exceptions import ToolError
 from lifecycle import Policy, Record, saved, should_close
 from observer import Observer
 from session import Session
+from broker_link import Handoff, Brokers, BrokerError
 from transport import checked, open_pty, profile_info
 
 sessions = {}
 controls = {}
 discovery_lock = threading.Lock()
 registry = threading.RLock()
+brokers = Brokers()
 
 
 @asynccontextmanager
@@ -31,6 +34,7 @@ async def lifetime(app):
         # Stdio clients grant a short grace period after EOF.
         with ThreadPoolExecutor(max_workers=12) as pool:
             futures = [pool.submit(finish, s, None) for s in list(sessions.values())]
+            futures.append(pool.submit(brokers.shutdown))
             futures.extend(pool.submit(c.shutdown, True) for c in controls.values())
             for future in futures:
                 if future.exception():
@@ -47,6 +51,8 @@ def tool(fn):
     async def call(*args, **kwargs):
         try:
             return await asyncio.to_thread(fn, *args, **kwargs)
+        except BrokerError as exc:
+            raise ToolError(str(exc)) from None
         except Timeout:
             raise ToolError("Terminal in use by another local session.") from None
         except ToolError:
@@ -57,6 +63,62 @@ def tool(fn):
                             "Check target and session state before retrying.") from None
     mcp.tool()(call)
     return fn
+
+
+@tool
+def ttyd_connect(target: str, policy: Policy = "auto", handoff: Handoff | None = None,
+                wait_ms: int = 30000) -> dict[str, object]:
+    """Start one local ttyd for an OpenSSH alias or trusted CLI profile.
+    User handles login in the pane. Auto for simple SSH, manual for menu commands.
+    Never send credentials. Wait up to 30s. Only use exec_command after idle.
+    """
+    result = brokers.open(name=target, policy=policy, handoff=handoff)
+    if wait_ms > 0 and result["status"] in STARTING:
+        return ttyd_status(result["session_id"], wait_ms)
+    return result
+
+
+STARTING = ("waiting_auth", "authenticated", "verifying")
+
+
+@tool
+def ttyd_status(session_id: str, wait_ms: int = 0) -> dict[str, object]:
+    """waiting_auth: pane owns input. authenticated: awaiting Bash. human: user in control.
+    Use wait_ms=30000 while starting. Only issue commands after verified idle.
+    handoff_required, paused or failed: stop polling, report reason once.
+    Never request login output, repeated hotkeys or automatic reconnection.
+    """
+    deadline = time.monotonic() + min(30000, max(0, wait_ms)) / 1000
+    while True:
+        result = brokers.call(session_id, "status")
+        left = deadline - time.monotonic()
+        if result["status"] not in STARTING or left <= 0:
+            return result
+        time.sleep(min(left, 0.25))
+
+
+@tool
+def ttyd_list() -> list[dict[str, object]]:
+    """List local ttyd brokers. Only detached ready brokers can be resumed."""
+    return brokers.listing()
+
+
+@tool
+def ttyd_resume(session_id: str) -> dict[str, object]:
+    """Acquire a detached ttyd broker on this machine. No login input is sent."""
+    return brokers.open(sid=session_id)
+
+
+@tool
+def ttyd_takeover(session_id: str, profile: str) -> dict[str, object]:
+    """Give the local user exclusive input at idle. The user releases with Ctrl+] in the pane."""
+    return brokers.call(session_id, "takeover", profile)
+
+
+@tool
+def ttyd_watch(session_id: str, profile: str) -> dict[str, object]:
+    """Add an extra read-only Windows pane. Never opens another upstream connection."""
+    return brokers.call(session_id, "observe", profile, enabled=True, extra=True)
 
 
 @tool
@@ -251,6 +313,8 @@ def list_sessions(profile: str | None = None) -> list[dict[str, object]]:
 @tool
 def set_policy(session_id: str, policy: Policy, profile: str | None = None) -> dict[str, object]:
     """Change the shutdown policy of an attached session without restarting it."""
+    if session_id.startswith("ttyd-"):
+        return brokers.call(session_id, "set_policy", profile, policy=policy)
     s = lookup(session_id, profile)
     with s.lock:
         if s.stop.is_set():
@@ -264,8 +328,10 @@ def set_policy(session_id: str, policy: Policy, profile: str | None = None) -> d
 def observe(session_id: str, profile: str | None = None,
             enabled: bool = True) -> dict[str, object]:
     """Open a read-only Windows Terminal split for live commands and output. Disable to stop.
-    Targets the most recently active window. No replay. Requires local Windows Terminal.
+    Targets the most recently active window. For ttyd, reopen or stop viewing without ending the terminal.
     """
+    if session_id.startswith("ttyd-"):
+        return brokers.call(session_id, "observe", profile, enabled=enabled)
     s = lookup(session_id, profile)
     with s.observer_lock:
         if not enabled:
@@ -297,6 +363,8 @@ def exec_command(session_id: str, command: str, yield_time_ms: int = 1000,
     """Run Bash in the same PTY. State persists. Poll write_stdin while running or more=true.
     Up to 64 KiB UTF-8. Wait capped at 30s. Keep PROMPT_COMMAND and __mcp_* reserved.
     """
+    if session_id.startswith("ttyd-"):
+        return brokers.call(session_id, "run", profile, text=command, wait=yield_time_ms, limit=max_chars)
     s = lookup(session_id, profile)
     return dict(s.run(command, yield_time_ms, max_chars), profile=s.pty.profile)
 
@@ -305,11 +373,15 @@ def exec_command(session_id: str, command: str, yield_time_ms: int = 1000,
 def write_stdin(session_id: str, chars: str = "", yield_time_ms: int = 1000,
                 max_chars: int = 32000, profile: str | None = None) -> dict[str, object]:
     """Poll with empty chars or send raw input to running work. CR enters, Ctrl+C interrupts."""
+    if session_id.startswith("ttyd-"):
+        return brokers.call(session_id, "write", profile, text=chars, wait=yield_time_ms, limit=max_chars)
     s = lookup(session_id, profile)
     return dict(s.write(chars, yield_time_ms, max_chars), profile=s.pty.profile)
 
 
 def remove(sid, terminate, profile):
+    if sid.startswith("ttyd-"):
+        return brokers.call(sid, "close" if terminate else "disconnect", profile)
     s = lookup(sid, profile)
     with s.lock, registry:
         if sessions.get(sid) is not s:

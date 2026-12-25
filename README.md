@@ -7,9 +7,10 @@
 - [remote-use 技能](skills/remote-use/SKILL.md) 负责选择 profile、管理会话和调用工具。
 - [remote-pty MCP](mcp/remote-pty/) 通过 stdio 提供任务发现、容器连接、命令执行、交互输入和旁观工具。
 - [使用与架构说明](docs/usage.md) 介绍会话生命周期、输出限制和扩展接口。
-- [项目背景、架构决策与路线图](docs/design.md) 说明为何采用持久 PTY，如何隔离 profile，以及未来如何接入 Ghostty、SSH 和其他终端。
+- [项目背景、架构决策与路线图](docs/design.md) 说明为何采用持久 PTY，如何隔离 profile，以及未来如何接入 Ghostty 和其他终端。
+- [本地 ttyd 与共享终端](docs/ttyd.md) 介绍 Windows 上的 SSH 登录、人工接管、多面板旁观和后台恢复。
 
-目前支持通过 Jupyter Terminal 访问 VTraining worker。自动分屏已在 Windows Terminal 验证。macOS 可以按下方步骤安装和开发，尚未实机验证。Ghostty 分屏和原生 SSH 后端仍待实现。
+目前支持通过 Jupyter Terminal 访问 VTraining worker，以及通过 Windows 本地 ttyd 启动 SSH 和可信 CLI。自动分屏已在 Windows Terminal 验证。macOS 可以按下方步骤安装和开发，尚未实机验证。Ghostty 分屏和原生 SSH 后端仍待实现。
 
 ## 本地安装
 
@@ -37,6 +38,10 @@ mkdir -p "$HOME/.codex/skills"
 ln -s "$PWD/skills/remote-use" "$HOME/.codex/skills/"
 codex mcp add remote-pty -- "$service/.venv/bin/python" "$service/server.py"
 ```
+
+### Windows 本地 ttyd
+
+安装 ttyd 和 Windows OpenSSH，重启 Codex 后说「用 SSH 连接 dev」。在右侧完成登录，自动交接后可随时说「让我接管」或「再开一个旁观面板」。工具管理本地 ttyd 进程，不需要远端安装软件或预先打开浏览器。已通过本机回环验证，企业堡垒机兼容性待实测。只使用 ttyd 时可跳过 Jupyter 配置。
 
 ### 每台机器单独配置 Jupyter
 
