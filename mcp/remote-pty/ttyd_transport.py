@@ -15,12 +15,9 @@ import websocket
 
 def executable():
     found = shutil.which("ttyd.exe")
-    if found:
-        return found
-    link = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/WinGet/Links/ttyd.exe"
-    if not link.is_file():
-        raise FileNotFoundError("Install ttyd first")
-    return str(link)
+    if not found:
+        raise FileNotFoundError("ttyd.exe not found on PATH")
+    return found
 
 
 class TtydPTY:

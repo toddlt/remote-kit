@@ -119,7 +119,7 @@ def launch(sid, name, policy, handoff):
     try:
         executable()
     except FileNotFoundError:
-        raise BrokerError("Install ttyd and restart MCP") from None
+        raise BrokerError("ttyd.exe not found on PATH. Restart Codex from a terminal where ttyd is available.") from None
     child = subprocess.Popen([sys.executable, "-E", "-s", "-u",
         str(Path(__file__).with_name("broker.py").resolve()), sid, name, policy, handoff],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

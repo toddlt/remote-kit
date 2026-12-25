@@ -1,9 +1,11 @@
 """No network, credentials, or live terminal required."""
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from ttyd_transport import executable
 from broker import Broker, ShellGate, Views, VerificationError, verify
 from broker_link import BrokerError, Brokers, Target, publish, target
 
@@ -14,6 +16,14 @@ class BrokerTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.enterContext(patch.object(Path, "home", return_value=self.root))
+
+    def test_ttyd_requires_path(self):
+        with patch.dict(os.environ, PATH=str(self.root)):
+            with self.assertRaisesRegex(FileNotFoundError, "PATH"):
+                executable()
+            tool = self.root / "ttyd.exe"
+            tool.touch(mode=0o755)
+            self.assertEqual(Path(executable()), tool)
 
     def test_target_only_local_config_supplies_argv(self):
         self.assertEqual(target("dev").command, ("ssh", "dev"))

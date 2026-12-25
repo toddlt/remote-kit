@@ -4,7 +4,7 @@ Windows 上运行 Codex、Windows Terminal、OpenSSH 和 ttyd。目标需要交�
 
 ## 使用
 
-安装 README 中的 MCP 和技能。安装 ttyd 后确保能从 PATH 或 WinGet 的 Links 目录找到 ttyd.exe。在仓库运行 `uv sync --locked --project mcp/remote-pty`，重启 Codex。只用 ttyd 不需要 Jupyter 凭据。
+安装 README 中的 MCP 和技能。安装 ttyd 后，在新终端用 `Get-Command ttyd.exe` 确认 PATH 已生效。MCP 只从进程继承的 PATH 查找 ttyd.exe。在仓库运行 `uv sync --locked --project mcp/remote-pty`，重启 Codex。只用 ttyd 不需要 Jupyter 凭据。
 
 1. 说「用 SSH 连接 dev，检查磁盘空间」。使用本机 OpenSSH 别名。Remote Kit 自己启动 ttyd，Windows 下显式指定工作目录。不要额外启动 ttyd 或在浏览器里登录。
 2. 在右侧面板核对主机指纹，按需输入密码、OTP。默认使用普通 SSH Shell 请求。OpenSSH 的本地 LocalCommand 在认证后打印本次随机标记，随后识别常见的 user@host:~$ 或 [user@host dir]# 提示符。稳定半秒后逐项核对终端收发、Bash、输入 TTY、base64、主机、用户和目录，最后走正式命令通道检查输出 TTY。提示符识别有局限，遇到菜单、特殊提示符或自定义 LocalCommand 应选手动交接。
