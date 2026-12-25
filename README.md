@@ -30,10 +30,13 @@ codex mcp add remote-pty -- "$service/.venv/Scripts/python.exe" "$service/server
 
 ### macOS
 
+可先试用 Jupyter/VTraining，尚未在 Mac 实机验证。当前 MCP 的本地 ttyd/SSH、人工接管和自动分屏仅支持 Windows。Mac 上安装 ttyd 也不会启用这些功能。
+
 ```sh
 cd "$HOME/remote-kit" || exit 1
 service="$PWD/mcp/remote-pty"
 uv sync --locked --project "$service"
+(cd "$service" && uv run --locked python -m unittest discover -q) || exit 1
 mkdir -p "$HOME/.codex/skills"
 ln -s "$PWD/skills/remote-use" "$HOME/.codex/skills/"
 codex mcp add remote-pty -- "$service/.venv/bin/python" "$service/server.py"
