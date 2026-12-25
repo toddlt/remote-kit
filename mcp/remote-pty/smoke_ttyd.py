@@ -36,6 +36,14 @@ async def shell(process):
     proc = PtyProcess.spawn([BASH, "--noprofile", "--norc", "-i"], dimensions=(40,160),
         env=dict(os.environ, PS1="(test_env) user@local-test:~$ ", INPUTRC="/dev/null"))
 
+    if "--readonly" in sys.argv:
+        proc.write(" PROMPT_COMMAND=':'; readonly PROMPT_COMMAND; printf 'HOOK%s\\n' OK\r")
+        pending = ""
+        while "HOOKOK" not in pending:
+            pending += await asyncio.wait_for(asyncio.to_thread(proc.read, 32768), 5)
+        # Preserve any prompt which arrived in the same PTY read.
+        process.stdout.write(pending.partition("HOOKOK")[2])
+
     async def forward():
         try:
             while block := await asyncio.to_thread(proc.read, 32768):

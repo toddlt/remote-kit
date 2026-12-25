@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from broker import Broker, ShellGate, Views, verify
+from broker import Broker, ShellGate, Views, VerificationError, verify
 from broker_link import BrokerError, Brokers, Target, publish, target
 
 
@@ -85,9 +85,41 @@ class BrokerTests(unittest.TestCase):
         for v in views.streams:
             v.publish.assert_called_once_with("output","line")
 
-    def test_verify_rejects_mismatch_and_suppresses_raw_output(self):
+    @staticmethod
+    def fixture():
         s = Mock()
-        s.run.return_value = dict(output="private\nuser\n/home\n/dev/pts/1",exit_code=0,more=False)
-        with self.assertRaises(ValueError) as exc:
-            verify(s,Target(("ssh","lab"),expected_host="expected"))
-        self.assertNotIn("private",str(exc.exception))
+        s.probe.side_effect = [dict(output=x, exit_code=0, more=False)
+                               for x in ("OK", "5.1", "/dev/pts/0", "/bin/base64",
+                                         "private-host", "private-user", "/private")]
+        s.run.return_value = dict(output="", exit_code=0, more=False)
+        return s
+
+    def test_verify_rejects_mismatch_and_suppresses_raw_output(self):
+        s = self.fixture()
+        with self.assertRaisesRegex(VerificationError, "expected_host") as exc:
+            verify(s, Target(("ssh", "lab"), expected_host="expected"))
+        self.assertNotIn("private", str(exc.exception))
+        s.run.assert_not_called()
+
+    def test_diagnose_channel_without_disclosing_output(self):
+        for begin, echo, data, code, reason in (
+                ("pending", False, False, None, "no terminal response"),
+                ("pending", True, True, None, "input echo"),
+                ("pending", False, True, None, "terminal traffic"),
+                (None, True, True, None, "completion missing"),
+                (None, True, True, 1, "exit code 1")):
+            s = self.fixture()
+            s.begin, s.got_echo, s.got_bytes = begin, echo, data
+            s.run.return_value = dict(output="private", exit_code=code, more=False)
+            with self.assertRaisesRegex(VerificationError, reason) as exc:
+                verify(s, target("lab"))
+            self.assertIn("command channel", str(exc.exception))
+            self.assertNotIn("private", str(exc.exception))
+            s.run.assert_called_once()
+
+    def test_missing_bash_stops_before_command(self):
+        s = self.fixture()
+        s.probe.side_effect = [dict(output=x, exit_code=0, more=False) for x in ("OK", "")]
+        with self.assertRaisesRegex(VerificationError, "Bash version"):
+            verify(s, target("lab"))
+        s.run.assert_not_called()

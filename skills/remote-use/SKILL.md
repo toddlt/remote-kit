@@ -15,7 +15,7 @@ description: 通过 remote-pty MCP 在 Windows 使用本地 ttyd 连接 SSH、re
 
 - 用户要求 SSH 或已配置的交互 CLI 时先调用 `ttyd_list()`。目标是 OpenSSH 别名、user@host 或可信本地配置名。已接入的会话用 `ttyd_status(session_id)`。已分离且 ready 的会话用 `ttyd_resume(session_id)`，若其他 MCP 持有租约，不要抢占。不要使用 Jupyter 的 attach、resume、list_profiles。
 - 新连接只调用一次 `ttyd_connect(target, policy="auto")`。不要手动启动 ttyd 或打开浏览器。用户要求保留时选 persistent。提醒用户只在右侧面板处理指纹确认、口令和 OTP。不要索取登录内容、转发凭据或模拟交接键。普通 SSH 默认自动交接。菜单、特殊提示符和自定义 LocalCommand 用手动模式 handoff="manual"，配置的非 SSH CLI 默认手动。仅在手动模式且用户已到达最终空闲 Bash 时提示一次 Ctrl+]。
-- 仅在 waiting_auth、authenticated、verifying 时用 `ttyd_status(session_id, wait_ms=30000)` 继续等待。两次长等待仍无进展就停止并简短报告。handoff_required、paused 或 failed 时只报告一次具体原因，禁止写入或自动重连。human 表示用户拥有输入权，不要干预。
+- 仅在 waiting_auth、authenticated、verifying 时用 `ttyd_status(session_id, wait_ms=30000)` 继续等待。两次长等待仍无进展就停止并简短报告。handoff_required、paused 或 failed 时只报告一次 reason 中的实际阶段与结果，禁止写入或自动重连。不要猜测目标不符，不要要求用户粘贴登录日志。human 表示用户拥有输入权，不要干预。
 - 收到 idle 后核对 hostname、user、tty、cwd 和目标。延用返回的 session_id 和完整 profile（包括 ttyd: 前缀），按下文通用 Bash 规则执行。旁观面板自动打开，重新打开用 `observe`，明确要求增加面板才用 `ttyd_watch`。停止全部旁观用 `observe(enabled=false)`。旁观不建立新的远程连接。
 - 用户要求自己输入时在空闲且无未读输出时用 `ttyd_takeover(session_id, profile)`。交还由用户在空闲 Bash 按 Ctrl+]，之后重新检查状态。不要打断前台命令。按用户意图 set_policy、disconnect 保留、close 结束。接回依赖旧 Broker 和上游连接仍存活，不能从进程记录推断终端可用。
 
@@ -49,7 +49,7 @@ description: 通过 remote-pty MCP 在 Windows 使用本地 ttyd 连接 SSH、re
 
 ## 通用 Bash 执行规则
 
-直接把 Bash 命令或多行脚本交给 `exec_command(session_id, command, profile=P)`。例如查看卡占用时传 `xpu-smi`。保留 `PROMPT_COMMAND` 和 `__mcp_*` 给服务使用。限制日志范围，避免输出凭据。
+直接把 Bash 命令或多行脚本交给 `exec_command(session_id, command, profile=P)`。例如查看卡占用时传 `xpu-smi`。保留 `__mcp_*` 给服务使用。Jupyter 还需保留 `PROMPT_COMMAND`。限制日志范围，避免输出凭据。
 
 - `status=running` 表示命令仍在执行。用 `write_stdin(session_id, chars="", profile=P)` 轮询，按需设置 `yield_time_ms`，最长等待 30 秒。等待返回后不要重复启动命令。
 - 交互程序需要输入时用同一工具发送字符，回车用 `\r`，中断用 `\u0003`。仅在确实需要中断目标前台任务时发送。

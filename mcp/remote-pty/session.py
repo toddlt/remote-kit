@@ -97,6 +97,7 @@ class Session:
 
     def _expect(self, key):
         self.key = key
+        self.got_bytes = self.got_echo = False
         self.csi_tail = ""
         prefix, suffix = ("@RK_", "@") if self.printable else ("\x1e", "\x1f")
         self.begin = prefix + "B" + key + suffix
@@ -112,6 +113,7 @@ class Session:
             return not self.begin and not self.stop.is_set()
 
     def _feed(self, data):
+        self.got_bytes = True
         if self.printable and (self.csi_tail or "\x1b" in data):
             data = self.csi_tail + data
             partial = _CSI_PART.search(data, max(0, len(data) - 128))
@@ -124,6 +126,8 @@ class Session:
         data = self.pending + data
         self.pending = ""
         if self.begin:
+            if self.key in data:
+                self.got_echo = True
             _, found, tail = data.partition(self.begin)
             if not found:
                 # A busy PTY may have evicted the beginning of the command.
@@ -161,6 +165,20 @@ class Session:
             self._lost()
             raise RuntimeError("Transport lost. Check remote state before retrying.") from None
 
+    def probe(self, expression):
+        """Broker-only fixed checks. The formatted response cannot match input echo."""
+        if not self.printable or self.observed:
+            raise ValueError("Private ttyd check required")
+        with self.lock:
+            key = secrets.token_hex(10)
+            with self.cv:
+                if self.state != "idle" or self.buffer:
+                    raise ValueError("Not idle")
+                self._expect(key)
+            self._send(r" printf '\n@RK_B%s@%s@RK_E%s:0@\n' " +
+                       f'{key} "{expression}" {key}\r')
+            return self._result(5000, 4096)
+
     def run(self, command, wait_ms=1000, limit=32000):
         if "\0" in command or len(command.encode()) > 65536:
             raise ValueError("Commands must fit in 64 KiB and contain no NUL")
@@ -186,12 +204,14 @@ class Session:
                     lines.append(f" __mcp_src+={encoded[i:i+2800]}\r")
                 source = '"$(printf %s "$__mcp_src" | base64 -d)"'
             if self.printable:
-                # One physical Bash line, no function declarations or PS2 prompts.
-                # The random key never appears adjacent to a marker in input echo.
-                done = (f'printf "@RK_E%s:%s%s@" {key} "$?" '
-                        '"$([[ -n $(jobs -p) ]] && printf :jobs)"; unset PROMPT_COMMAND')
-                lines.append(f" PROMPT_COMMAND='{done}'; "
-                             f"printf '\\n@RK_B%s@' {key}; eval -- {source}\r")
+                # Complete inline, before any user prompt hooks. A temporary
+                # SIGINT trap lets Bash reach printf after Ctrl+C. Restore it.
+                lines.append(
+                    " __mcp_i=$(trap -p INT); trap : INT; "
+                    f"printf '\\n@RK_B%s@' {key}; eval -- {source}; "
+                    f"printf '@RK_E%s:%s%s@' {key} \"$?\" "
+                    '"$([[ -n $(jobs -p) ]] && printf :jobs)"; '
+                    'trap - INT; eval "$__mcp_i"; unset __mcp_i\r')
             else:
                 # Bash calls PROMPT_COMMAND even after Ctrl+C interrupts foreground work.
                 lines.append(

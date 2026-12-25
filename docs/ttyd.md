@@ -7,7 +7,7 @@ Windows 上运行 Codex、Windows Terminal、OpenSSH 和 ttyd。目标需要交�
 安装 README 中的 MCP 和技能。安装 ttyd 后确保能从 PATH 或 WinGet 的 Links 目录找到 ttyd.exe。在仓库运行 `uv sync --locked --project mcp/remote-pty`，重启 Codex。只用 ttyd 不需要 Jupyter 凭据。
 
 1. 说「用 SSH 连接 dev，检查磁盘空间」。使用本机 OpenSSH 别名。Remote Kit 自己启动 ttyd，Windows 下显式指定工作目录。不要额外启动 ttyd 或在浏览器里登录。
-2. 在右侧面板核对主机指纹，按需输入密码、OTP。默认使用普通 SSH Shell 请求。OpenSSH 的本地 LocalCommand 在认证后打印本次随机标记，随后识别常见的 user@host:~$ 或 [user@host dir]# 提示符。稳定半秒后用一条 Bash 命令核对目标、TTY 和执行能力。提示符识别有局限，遇到菜单、特殊提示符或自定义 LocalCommand 应选手动交接。
+2. 在右侧面板核对主机指纹，按需输入密码、OTP。默认使用普通 SSH Shell 请求。OpenSSH 的本地 LocalCommand 在认证后打印本次随机标记，随后识别常见的 user@host:~$ 或 [user@host dir]# 提示符。稳定半秒后逐项核对终端收发、Bash、输入 TTY、base64、主机、用户和目录，最后走正式命令通道检查输出 TTY。提示符识别有局限，遇到菜单、特殊提示符或自定义 LocalCommand 应选手动交接。
 3. 提示 READ ONLY 后，Agent 获得输入权。旁观显示命令、输出及退出状态，可按 q 或 Esc 关闭。空闲 30 秒自动收起。说「重新打开旁观」或「再开一个旁观面板」。多个旁观者各有独立队列，较慢的面板可能跳过输出。
 4. 说「让我接管」。只在 Agent 空闲且没有未读输出时接管，旧旁观会收起。人工面板和 Agent 使用同一个 PTY。人工期间的原始输入输出不发给 MCP 和旁观者。结束后在原目标空闲 Bash 提示符按 Ctrl+]，验证通过后面板重新变为只读。关闭人工接管面板会暂停 Agent 输入，可以重新请求接管。关闭初次认证面板会取消本次连接。
 5. 说「分离并保留连接」或「关闭连接」。正常退出 MCP 时，auto 回收 Agent 空闲且没有已知后台作业的会话，persistent 保留已交接的连接，ephemeral 结束连接。初次登录尚未完成时退出 MCP 会取消登录。关闭旁观面板与关闭连接相互独立。
@@ -49,7 +49,9 @@ ttyd 使用随机回环端口、临时认证凭据、来源检查和单客户端
 - `ttyd_list()` 查看本地 Broker。`ready` 表示已建立控制通道，实际控制权需查询状态。attached_here 仅表示当前 MCP 是否持有该连接。
 - `ttyd_connect(target, policy="auto", wait_ms=30000)` 打开新连接，`ttyd_status(session_id, wait_ms=30000)` 等待。已分离的 ready 会话用 `ttyd_resume(session_id)` 接回。
 - `exec_command`、`write_stdin`、`set_policy`、`observe`、`disconnect`、`close` 使用 session_id 及完整的 ttyd: 前缀 profile。观察新增面板使用 `ttyd_watch`，停止全部旁观使用 `observe(enabled=false)`。人工接管用 `ttyd_takeover`。
-- 认证后仅支持 Bash 命令协议。保留 PROMPT_COMMAND 给服务使用。若命令异常中断导致状态未知，避免重复执行有副作用的命令。
+- 认证后仅支持 Bash 命令协议。ttyd 在命令内直接返回退出状态，不改写 PROMPT_COMMAND。执行期间会临时设置 INT trap 以处理 Ctrl+C，正常完成后恢复原设置。请保留 __mcp_* 变量。若命令异常中断导致状态未知，避免重复执行有副作用的命令。
+
+验证失败时，reason 标明出错步骤，并区分终端断开、输入回显、起始标记缺失、结束标记缺失、非零退出码和目标比对失败。服务不把失败检查的原始终端内容交给 MCP。收到超时只表示未能确认结果，不能推断命令没有执行。
 
 ## 本地验证
 
@@ -58,7 +60,8 @@ ttyd 使用随机回环端口、临时认证凭据、来源检查和单客户端
 ```powershell
 uv run --locked python -m unittest discover -q
 uv run --locked --with asyncssh --with pywinpty python smoke_ttyd.py
+uv run --locked --with asyncssh --with pywinpty python smoke_ttyd.py --readonly
 uv run --locked --with asyncssh --with pywinpty python smoke_ttyd.py --panes
 ```
 
-最后一条会打开临时测试面板，不需要输入任何凭据。
+第三条在模拟目标中将 PROMPT_COMMAND 设为只读。最后一条会打开临时测试面板，不需要输入任何凭据。

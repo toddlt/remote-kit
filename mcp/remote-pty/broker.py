@@ -100,17 +100,53 @@ def panel():
         return conn
 
 
+class VerificationError(ValueError):
+    """Only fixed stage names, status flags and numeric exit codes may cross IPC."""
+
+
+def checked_output(s, stage, result):
+    if result.get("status") == "disconnected":
+        raise VerificationError(f"{stage}: terminal disconnected.")
+    if result["more"] or result.get("dropped_chars"):
+        raise VerificationError(f"{stage}: output exceeded the verification limit.")
+    code = result["exit_code"]
+    if code is None:
+        if not s.begin:
+            detail = "start marker received, completion missing"
+        elif s.got_echo:
+            detail = "input echo received, start marker missing"
+        elif s.got_bytes:
+            detail = "terminal traffic received, start marker missing"
+        else:
+            detail = "no terminal response"
+        raise VerificationError(f"{stage}: timed out ({detail}).")
+    if code != 0:
+        raise VerificationError(f"{stage}: exit code {code}.")
+    return clean(result["output"]).strip()
+
+
 def verify(s, dest):
-    # Use the actual single-line command path. Never publish a failed probe or its output.
-    result = s.run('test -n "$BASH_VERSION" && test -t 0 && test -t 1 && '
-                   'command -v base64 >/dev/null && hostname && whoami && pwd && tty', 8000)
-    fields = [line for line in clean(result["output"]).splitlines() if line.strip()]
-    if result["exit_code"] != 0 or len(fields) != 4 or result["more"]:
-        raise ValueError("Shell check failed")
-    host, user, cwd, tty = fields
-    if ((dest.expected_host and host != dest.expected_host) or
-            (dest.expected_user and user != dest.expected_user)):
-        raise ValueError("Unexpected target")
+    def field(stage, expression):
+        value = checked_output(s, stage, s.probe(expression))
+        if not value or len(value.splitlines()) != 1:
+            raise VerificationError(f"{stage}: missing or malformed response.")
+        return value
+
+    if field("Terminal round trip", "OK") != "OK":
+        raise VerificationError("Terminal round trip: unexpected response.")
+    field("Bash version", "$BASH_VERSION")
+    tty = field("Input TTY", "$(test -t 0 && tty)")
+    field("base64 lookup", "$(command -v base64)")
+    host = field("Hostname", "$(hostname)")
+    user = field("Username", "$(whoami)")
+    cwd = field("Working directory", "$(pwd)")
+    if dest.expected_host and host != dest.expected_host:
+        raise VerificationError("Hostname does not match expected_host.")
+    if dest.expected_user and user != dest.expected_user:
+        raise VerificationError("Username does not match expected_user.")
+    # Exercise the same path as an MCP command, without substituting another
+    # protocol after login or exposing the probe output.
+    checked_output(s, "Bash command channel (stdout TTY)", s.run("test -t 1", 8000))
     return dict(hostname=host, user=user, cwd=cwd, tty=tty)
 
 
@@ -190,7 +226,7 @@ class Broker:
         send(conn, {"enabled": False, "display": "\n  Checking Bash and target...\n"})
         info = verify(self.s, self.dest)
         if self.info and any(info[k] != self.info[k] for k in ("hostname", "user", "tty")):
-            raise ValueError("Target changed")
+            raise VerificationError("Host, user or TTY changed during takeover.")
         self.info = info
         self.raw = queue.Queue(512)
         with suppress(Exception):
@@ -209,6 +245,9 @@ class Broker:
             try:
                 with conn:
                     self.human(conn)
+            except VerificationError as exc:
+                self.failure = str(exc)
+                self.owner = "paused"
             except Exception:
                 self.failure = "Human pane closed or verification failed. Agent input remains locked."
                 self.owner = "paused"
@@ -326,7 +365,7 @@ def run(sid, name, policy, handoff):
                         broker.views.stop(immediate=True)
     except Exception as exc:
         if not cancel.exists():
-            reason = ("Bash command or target verification failed." if isinstance(exc, ValueError)
+            reason = (str(exc) if isinstance(exc, VerificationError)
                       else "Panel or local ttyd unavailable, closed or timed out.")
             state("failed", reason=reason + " No usable session.")
             if pty:
